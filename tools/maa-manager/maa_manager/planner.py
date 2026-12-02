@@ -314,7 +314,7 @@ _TARGET_ACTIONS = {
 }
 
 
-def _rewrite(script, groups, selected, box, tokens=frozenset()):
+def _rewrite(script, groups, selected, box, tokens=frozenset(), units=frozenset()):
     script["opers"] = []
     script["groups"] = []
     group_defs = {g["name"]: g for g in groups}
@@ -372,12 +372,16 @@ def _rewrite(script, groups, selected, box, tokens=frozenset()):
         elif action_type in ("setunitlocation", "设置单位坐标"):
             named.add(name)
         elif name and name not in named and name not in tokens and action_type in _TARGET_ACTIONS:
-            issues.append(_gap(name, "action_target", None, name, "unresolved"))
+            if name in units:
+                # A known unit outside the squad is most likely provided by the stage itself.
+                issues.append(_gap(name, "stage_unit", None, name, "assumed"))
+            else:
+                issues.append(_gap(name, "action_target", None, name, "unresolved"))
     return issues
 
 
 def plan_candidate(content: dict, box: dict, substitutions: list, tokens=frozenset(),
-                   assume_skills: bool = False) -> dict:
+                   assume_skills: bool = False, units=frozenset()) -> dict:
     """Return ready/training/blocked and a rewritten script only when ready.
 
     ``tokens`` names summons (e.g. 令's “弦惊”) that actions may deploy without a slot.
@@ -421,7 +425,7 @@ def plan_candidate(content: dict, box: dict, substitutions: list, tokens=frozens
         gaps.extend(choice["gaps"])
     script = deepcopy(content)
     if all(c is not None for c in selected):
-        gaps.extend(_rewrite(script, content.get("groups", []), selected, box, tokens))
+        gaps.extend(_rewrite(script, content.get("groups", []), selected, box, tokens, units))
     if not slots:
         # Scripts without a team (e.g. SkillDaemon idling) rely on the in-game formation,
         # so the Box cannot tell whether they will work.

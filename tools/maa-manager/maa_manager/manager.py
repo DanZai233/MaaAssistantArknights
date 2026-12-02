@@ -90,13 +90,26 @@ TIERS = ("ready", "support", "trainable", "needs_manual_level", "blocked")
 
 
 def _tokens():
+    """Names a script may deploy without a squad slot: summons and units the stage provides
+    (unobtainable characters such as the Elite Operators in chapter finales)."""
     chars = json.loads((gamedata.resource_dir() / "battle_data.json").read_bytes())["chars"]
-    return frozenset(v["name"] for k, v in chars.items() if k.startswith("token_") and v.get("name"))
+    table = gamedata.table("character_table")
+    names = set()
+    for identifier, entry in chars.items():
+        provided = identifier.startswith(("token_", "trap_")) or table.get(identifier, {}).get("isNotObtainable")
+        if provided and entry.get("name"):
+            names.add(entry["name"])
+    return frozenset(names)
+
+
+def _units():
+    chars = json.loads((gamedata.resource_dir() / "battle_data.json").read_bytes())["chars"]
+    return frozenset(v["name"] for v in chars.values() if v.get("name"))
 
 
 def _evaluate(records, box, infer, support=False, assume=False):
     rules = _local_json("MAA_SUBSTITUTIONS_FILE", [])
-    tokens = _tokens()
+    tokens, units = _tokens(), _units()
     result, errors = [], []
     chars = skills = None
     if infer:
@@ -108,10 +121,10 @@ def _evaluate(records, box, infer, support=False, assume=False):
         try:
             content = record["content"]
             extra = automatic_rules(content, box, gamedata.resource_dir(), chars, skills, assume) if infer else []
-            plan = planner.plan_candidate(content, box, rules + extra, tokens, assume)
+            plan = planner.plan_candidate(content, box, rules + extra, tokens, assume, units)
             if extra:
                 # Substitutes must not displace a better plan, e.g. borrowing the exact operator.
-                plain = planner.plan_candidate(content, box, rules, tokens, assume)
+                plain = planner.plan_candidate(content, box, rules, tokens, assume, units)
                 if _tier(plain, support) < _tier(plan, support):
                     plan, extra = plain, []
             applied = [(a["original"], a["name"]) for a in plan["assignments"] if a["source"] == "substitution"]
