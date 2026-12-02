@@ -230,7 +230,8 @@ def _battle(candidate, support=False, preopened=False, potions=0):
         if opened["status"] != "opened":
             return {"status": "navigation_failed", "data": {"outcome": "not_started"},
                     "errors": opened["errors"]}
-        if opened.get("stars") == 3:
+        if not opened.get("pending_reward"):
+            # No "三星获得" tag: the first three-star reward was already collected.
             return {"status": "completed", "data": {"outcome": "already_three_stars"}, "errors": []}
     with TemporaryDirectory() as folder:
         path = Path(folder) / "copilot.json"
@@ -508,7 +509,8 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
                 break
             continue
         nav_failures = 0
-        if opened.get("stars") == 3:
+        if not opened.get("pending_reward"):
+            # Only stages that still show the "三星获得" tag are fought; never replay a cleared one.
             progress.record(stage["stage_id"], "three_stars")
             already.append(f"{progress.KIND_LABEL[stage['kind']]} {stage['code']}")
             trouble = 0

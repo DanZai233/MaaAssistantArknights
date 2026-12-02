@@ -31,6 +31,9 @@ SKILLS = {"a1": skill("AUTO"), "a2": skill("MANUAL"), "a3": skill("AUTO"),
           "b1": skill("MANUAL"), "b2": skill("AUTO"), "c1": skill("AUTO"), "d1": skill("MANUAL")}
 
 
+OPENED = {"status": "opened", "pending_reward": True, "errors": []}
+
+
 class Isolated(unittest.TestCase):
     """Private state, resource and game data folders for every test."""
 
@@ -125,7 +128,7 @@ class StageTest(Isolated):
 
         with patch.object(manager.copilots, "search", return_value=[record("甲", "乙")]), \
                 patch.object(native, "run_task", side_effect=run), \
-                patch.object(native, "open_stage", return_value={"status": "opened", "errors": []}) as nav:
+                patch.object(native, "open_stage", return_value=OPENED) as nav:
             blocked = manager.run_stage("1-7", 5, False, False, False, 0)
             result = manager.run_stage("1-7", 5, False, False, False, 0, allow_support=True)
         self.assertEqual(blocked["status"], "blocked")
@@ -297,7 +300,7 @@ class ProgressTest(Isolated):
             return {"status": "completed", "outcome": "three_stars", "id": 1,
                     "battles": [{"outcome": "three_stars"}]}
 
-        opened = {"status": "opened", "stars": 0, "errors": []}
+        opened = {"status": "opened", "stars": 0, "pending_reward": True, "errors": []}
         with patch.object(manager, "_roster", return_value={}), \
                 patch.object(native, "open_stage", return_value=opened), \
                 patch.object(manager, "run_stage", side_effect=clear) as run:
@@ -311,7 +314,7 @@ class ProgressTest(Isolated):
 
     def test_push_skips_stages_that_already_have_three_stars(self):
         def opened(nav):
-            return {"status": "opened", "stars": 3 if nav in ("1-1", "1-2") else 0, "errors": []}
+            return {"status": "opened", "pending_reward": nav not in ("1-1", "1-2"), "errors": []}
 
         with patch.object(manager, "_roster", return_value={}), \
                 patch.object(native, "open_stage", side_effect=opened), \
@@ -322,7 +325,7 @@ class ProgressTest(Isolated):
         self.assertIn("main_01-02", progress.load()["cleared"])
 
     def test_push_stops_and_asks_when_sanity_runs_out(self):
-        opened = {"status": "opened", "stars": 0, "errors": []}
+        opened = {"status": "opened", "stars": 0, "pending_reward": True, "errors": []}
         empty = {"status": "out_of_sanity", "outcome": "out_of_sanity", "ask_user": "...",
                  "battles": [{"outcome": "out_of_sanity", "potions_used": 0}]}
         with patch.object(manager, "_roster", return_value={}), \
@@ -344,7 +347,7 @@ class ProgressTest(Isolated):
         scripts = [record("甲", ident=1, stage_id="main_01-01"), record("甲", ident=2, stage_id="main_01-01")]
         with patch.object(manager.copilots, "search", return_value=scripts), \
                 patch.object(native, "run_task", side_effect=run), \
-                patch.object(native, "open_stage", return_value={"status": "opened", "errors": []}):
+                patch.object(native, "open_stage", return_value=OPENED):
             result = manager.run_stage("main_01-01", 5, False, False, False, 0, box={"甲": {}})
         self.assertEqual([b["outcome"] for b in result["battles"]], ["failed", "three_stars"])
         self.assertIn("main_01-01", progress.load()["cleared"])

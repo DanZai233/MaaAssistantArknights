@@ -333,6 +333,24 @@ def run_task(task: str, params: dict, timeout: float | None = None) -> dict:
     return result
 
 
+def pending_reward(bgr: bytes, width: int, height: int) -> bool:
+    """True when the reward panel shows the yellow "三星获得" tag, i.e. the first three-star
+    reward (Originite Prime) has not been collected yet. Works for normal, 磨难 and 险地 stages,
+    whose star icons differ. Calibrated on 1280x720: band x 920-1269, y 520-575; the tag gives
+    ~1000 yellow pixels, item icons alone stay below ~200.
+    """
+    sx, sy = width / 1280, height / 720
+    yellow = 0
+    for y in range(int(520 * sy), int(576 * sy)):
+        row = y * width
+        for x in range(int(920 * sx), min(width, int(1270 * sx))):
+            i = (row + x) * 3
+            b, g, r = bgr[i], bgr[i + 1], bgr[i + 2]
+            if r > 200 and g > 160 and b < 90:
+                yellow += 1
+    return yellow >= 500 * sx * sy
+
+
 def count_stars(bgr: bytes, width: int, height: int) -> int:
     """Lit stars in the stage detail header (top right): each is a ~50px wide cyan blob.
 
@@ -403,16 +421,19 @@ def open_stage(code: str, timeout: float = 240) -> dict:
             return {"status": "navigation_failed", "stage": code, "errors": result["errors"]}
         time.sleep(2)  # let the detail panel finish its animation
         stars = None
-        # The panel slides in and the first frames can be stale: read several frames and keep
-        # the best, so a stage that already has three stars is never replayed.
+        reward = False
+        # The panel slides in and the first frames can be stale: read several frames. The
+        # first-clear tag decides whether the stage still grants Originite Prime.
         for _ in range(5):
             try:
-                found = count_stars(*_session.capture())
+                frame = _session.capture()
             except MaaError:
-                found = None
-            if found is not None:
-                stars = max(stars or 0, found)
-            if stars == 3:
+                time.sleep(1)
+                continue
+            reward = reward or pending_reward(*frame)
+            stars = max(stars or 0, count_stars(*frame))
+            if reward or stars == 3:
                 break
             time.sleep(1)
-    return {"status": "opened", "stage": code, "stars": stars, "errors": result["errors"]}
+    return {"status": "opened", "stage": code, "stars": stars, "pending_reward": reward,
+            "errors": result["errors"]}
