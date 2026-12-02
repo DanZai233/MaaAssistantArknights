@@ -32,8 +32,9 @@ def main(argv=None):
     push.add_argument("--stages", type=int, default=10, help="本次最多尝试的关卡数，默认 10")
     push.add_argument("--sanity", type=int, default=120, help="理智预算，默认 120")
     push.add_argument("--no-support", action="store_true", help="不借助战")
-    push.add_argument("--inferred", action="store_true", help="允许同分支替代干员")
-    push.add_argument("--hard", action="store_true", help="包括磨难/险地")
+    push.add_argument("--no-inferred", action="store_true", help="不用同分支干员替代（默认会替代缺失或练度不够的干员）")
+    push.add_argument("--strict-skills", action="store_true", help="技能等级/模组未知时不当作满足")
+    push.add_argument("--no-hard", action="store_true", help="不打磨难/险地（默认会打）")
     push.add_argument("--plan", action="store_true", help="只列出待推关卡，不执行")
 
     tool = commands.add_parser("tool", help="直接调用一个工具")
@@ -77,11 +78,12 @@ def main(argv=None):
         import time
 
         name = "push_plan" if args.plan else "push_stages"
-        arguments = {"include_hard": args.hard}
+        arguments = {"include_hard": not args.no_hard}
         if not args.plan:
             arguments.update(request_id=f"cli-push-{time.strftime('%Y%m%d%H%M%S')}", max_stages=args.stages,
                              max_sanity=args.sanity, allow_support=not args.no_support,
-                             allow_inferred=args.inferred)
+                             allow_inferred=not args.no_inferred,
+                             assume_skills=not args.strict_skills)
         print(json.dumps(server.call(name, arguments), ensure_ascii=False, indent=1, default=str))
         return 0
 

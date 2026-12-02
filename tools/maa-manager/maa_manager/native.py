@@ -112,6 +112,8 @@ class _Session:
             "AsstStart": ([ctypes.c_void_p], ctypes.c_bool),
             "AsstStop": ([ctypes.c_void_p], ctypes.c_bool),
             "AsstRunning": ([ctypes.c_void_p], ctypes.c_bool),
+            "AsstAsyncScreencap": ([ctypes.c_void_p, ctypes.c_bool], ctypes.c_int32),
+            "AsstGetImageBgr": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64], ctypes.c_uint64),
         }
         for name, (arguments, result) in signatures.items():
             function = getattr(lib, name)
@@ -148,10 +150,31 @@ class _Session:
         if not connected:
             raise MaaError(f"Cannot connect to {address}; start the emulator or set MAA_ADB_ADDRESS")
 
+    def _wait_idle(self, timeout: float = 30) -> bool:
+        # AllTasksCompleted is delivered slightly before MaaCore clears its running flag.
+        deadline = time.monotonic() + timeout
+        while self._lib.AsstRunning(self._handle):
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.2)
+        return True
+
+    def capture(self) -> tuple[bytes, int, int]:
+        """Fresh screenshot as raw BGR bytes plus width and height."""
+        self._connect()
+        self._lib.AsstAsyncScreencap(self._handle, True)
+        size = 3840 * 2160 * 3
+        buffer = ctypes.create_string_buffer(size)
+        got = int(self._lib.AsstGetImageBgr(self._handle, buffer, size))
+        if got <= 0 or got >= size:
+            raise MaaError("Screenshot failed")
+        height = int(round((got / 3 * 9 / 16) ** 0.5))
+        return buffer.raw[:got], got // 3 // height, height
+
     def run(self, task: str, params: dict, timeout: float, stop_on: frozenset[str] = frozenset()) -> dict:
         """Run one task chain. With ``stop_on``, stop as soon as one of those steps starts."""
         self._connect()
-        if self._lib.AsstRunning(self._handle):
+        if not self._wait_idle():
             raise MaaError("MaaCore is already running a task")
         with self._changed:
             self._events.clear()
@@ -177,6 +200,8 @@ class _Session:
         elif not any(msg == ALL_TASKS_COMPLETED for msg, _ in events):
             self._halt()
             result["status"] = "timeout"
+        else:
+            self._wait_idle(10)
         return result
 
     def _halt(self):
@@ -270,15 +295,51 @@ def run_task(task: str, params: dict, timeout: float | None = None) -> dict:
     return result
 
 
+def count_stars(bgr: bytes, width: int, height: int) -> int:
+    """Lit stars in the stage detail header (top right): each is a ~50px wide cyan blob.
+
+    Calibrated on 1280x720 coordinates: band x 860-1279, y 90-145. Unlit stars, the
+    auto-deploy lock banner and text produce only small blobs.
+    """
+    sx, sy = width / 1280, height / 720
+    ys = range(int(90 * sy), int(146 * sy))
+    columns = []
+    for x in range(int(860 * sx), min(width, int(1280 * sx))):
+        count = 0
+        for y in ys:
+            i = (y * width + x) * 3
+            b, g, r = bgr[i], bgr[i + 1], bgr[i + 2]
+            if b > 180 and g > 140 and r < 120:
+                count += 1
+        columns.append(count)
+    stars, run_width, run_total = 0, 0, 0
+    for count in columns + [0]:
+        if count >= 4 * sy:
+            run_width += 1
+            run_total += count
+            continue
+        if run_width >= 35 * sx and run_total >= 800 * sx * sy:
+            stars += 1
+        run_width = run_total = 0
+    return stars
+
+
 def open_stage(code: str, timeout: float = 240) -> dict:
     """Navigate to a stage's detail page with Fight's navigation and stop before it starts.
 
     Copilot's list mode only searches the chapter map that is already on screen, so the
     stage must be opened first. Fight is stopped as soon as the detail page appears, which
-    also works for stages without three stars (where auto-deploy is unavailable).
+    also works for stages without three stars (where auto-deploy is unavailable). The
+    header is then read to report how many stars the stage already has.
     """
     with _lock:
         result = _session.run("Fight", {"stage": code, "times": 1, "medicine": 0, "stone": 0},
                               timeout, stop_on=STAGE_DETAIL_STEPS)
-    return {"status": "opened" if result["status"] == "reached" else "navigation_failed",
-            "stage": code, "errors": result["errors"]}
+        if result["status"] != "reached":
+            return {"status": "navigation_failed", "stage": code, "errors": result["errors"]}
+        time.sleep(1.5)  # let the detail panel finish its animation
+        try:
+            stars = count_stars(*_session.capture())
+        except MaaError:
+            stars = None
+    return {"status": "opened", "stage": code, "stars": stars, "errors": result["errors"]}

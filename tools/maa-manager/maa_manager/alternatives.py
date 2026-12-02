@@ -1,4 +1,4 @@
-"""Infer substitutions for absent operators from the same sub-profession.
+"""Infer substitutions for absent or under-trained operators from the same sub-profession.
 
 A replacement from the same branch (for example 速射手 for 速射手) keeps the
 same attack range, blocking and deployment position, so a strategy usually
@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from . import planner
 from .gamedata import ROLE
 
-PER_SOURCE = 3
+PER_SOURCE = 4
 
 
 def _rarity(entry: dict) -> int:
@@ -91,9 +92,17 @@ def replacement_for(spec: dict, entry: dict, source: dict | None = None,
     }
 
 
+def _usable(spec: dict, box: dict, assume: bool) -> bool:
+    try:
+        return not [g for g in planner._gaps(spec, box, assume) if g["kind"] != "assumed"]
+    except (ValueError, TypeError):
+        return True
+
+
 def automatic_rules(content: dict, box: dict, resource_dir: Path, characters: dict,
-                    skill_table: dict | None = None) -> list[dict]:
-    """Return planner substitution rules for every operator the Box lacks."""
+                    skill_table: dict | None = None, assume: bool = False) -> list[dict]:
+    """Return planner substitution rules for every operator the Box lacks or cannot field
+    at the required training (elite, level, skill, module, potential)."""
     del resource_dir  # Reserved for regional tables; CN data is shared today.
     by_name = _obtainable(characters)
     owned = {}
@@ -106,7 +115,7 @@ def automatic_rules(content: dict, box: dict, resource_dir: Path, characters: di
     for spec in _specs(content):
         name = spec.get("name")
         key = (name, spec.get("skill", 0))
-        if not isinstance(name, str) or name in box or key in seen:
+        if not isinstance(name, str) or key in seen or (name in box and _usable(spec, box, assume)):
             continue
         seen.add(key)
         sources = by_name.get(name, [])
@@ -119,6 +128,10 @@ def automatic_rules(content: dict, box: dict, resource_dir: Path, characters: di
             if owner == name or entry.get("subProfessionId") != branch:
                 continue
             gap = _rarity(entry) - _rarity(source)
+            # A substitute may be stronger, or at most one rarity weaker, and must have a skill
+            # when the strategy uses one (e.g. no 1-star event unit for a 6-star caster).
+            if gap < -1 or (spec.get("skill") and not entry.get("skills")):
+                continue
             training = (record.get("elite") or 0, record.get("level") or 0)
             # Same rarity first, then stronger operators, then better trained ones.
             options.append(((abs(gap), gap < 0, (-training[0], -training[1])), entry, gap))
@@ -130,7 +143,8 @@ def automatic_rules(content: dict, box: dict, resource_dir: Path, characters: di
                     "source": name,
                     "source_skill": spec.get("skill", 0),
                     "replacement": replacement_for(spec, entry, source, skill_table),
-                    "reason": f"same branch {branch}, rarity {gap:+d}",
+                    "reason": f"{'under-trained' if name in box else 'absent'} {name}: same branch {branch}, "
+                              f"rarity {gap:+d}",
                 }
             )
     return rules

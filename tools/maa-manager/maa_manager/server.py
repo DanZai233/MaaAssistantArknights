@@ -225,15 +225,18 @@ def plan_stage(
     stage: Stage,
     limit: Limit = 10,
     use_model: Annotated[bool, Field(description="Let DeepSeek pick among equally ranked scripts")] = False,
-    allow_inferred: Annotated[bool, Field(description="Allow same-branch substitutes for absent "
-                                                      "operators")] = False,
+    allow_inferred: Annotated[bool, Field(description="Allow same-branch substitutes (higher or lower "
+                                                      "rarity) for absent or under-trained operators")] = False,
     allow_support: Annotated[bool, Field(description="Allow borrowing one absent operator from "
                                                      "friends' support units")] = False,
+    assume_skills: Annotated[bool, Field(description="Treat skill ranks / modules the Box does not record as met "
+                                              "(OperBox cannot read them); listed as assumptions")] = True,
 ) -> dict:
     """Rank strategies for a stage against the cached Box. Each candidate has a tier (ready,
     support, trainable, needs_manual_level, blocked), team assignments, gaps and substitutions.
     Scans the Box first when no cache exists."""
-    return manager.locked(manager.plan_stage, stage, None, limit, use_model, allow_inferred, allow_support)
+    return manager.locked(manager.plan_stage, stage, None, limit, use_model, allow_inferred, allow_support,
+                          assume_skills)
 
 
 @mcp.tool()
@@ -285,12 +288,14 @@ def run_stage(
                                              "trainable")] = False,
     farm_runs: FarmRuns = 0,
     allow_catalyst: bool = False,
+    assume_skills: Annotated[bool, Field(description="Treat skill ranks / modules the Box does not record as met "
+                                              "(OperBox cannot read them); listed as assumptions")] = True,
 ) -> dict:
     """SPENDS RESOURCES. Scan the Box, choose the best strategy, optionally train the team, then
     clear the stage with MaaCore Copilot (auto formation, optional support unit)."""
     arguments = {"stage": stage, "limit": limit, "use_model": use_model, "allow_inferred": allow_inferred,
                  "train": train, "farm_runs": farm_runs, "allow_catalyst": allow_catalyst,
-                 "allow_support": allow_support}
+                 "allow_support": allow_support, "assume_skills": assume_skills}
     result = manager.once(request_id, "run_stage", arguments, manager.run_stage)
     memory.log(f"run_stage {stage}: {result.get('status')} {result.get('outcome', '')} script {result.get('id')}")
     return result
@@ -301,7 +306,7 @@ def run_stage(
 @mcp.tool()
 def push_plan(
     limit: Annotated[int, Field(ge=1, le=50)] = 20,
-    include_hard: Annotated[bool, Field(description="Include 磨难 / 险地 stages")] = False,
+    include_hard: Annotated[bool, Field(description="Include 磨难 / 险地 stages")] = True,
 ) -> dict:
     """Stages whose first three-star clear still grants Originite Prime (main, 突袭, S stages),
     in story order with unlocked ones first, based on declared and observed progress."""
@@ -329,19 +334,24 @@ def push_stages(
     max_stages: Annotated[int, Field(ge=1, le=40, description="Stages to attempt in this run")] = 10,
     max_sanity: Annotated[int, Field(ge=0, le=1000, description="Sanity budget for battles")] = 120,
     allow_support: bool = True,
-    allow_inferred: bool = False,
-    include_hard: bool = False,
+    allow_inferred: Annotated[bool, Field(description="Substitute absent or under-trained operators "
+                                                      "with same-branch ones and rewrite the script")] = True,
+    assume_skills: Annotated[bool, Field(description="Treat skill ranks / modules the Box does not record as met "
+                                              "(OperBox cannot read them); listed as assumptions")] = True,
+    include_hard: Annotated[bool, Field(description="Include 磨难 / 险地 (normal first, then hard)")] = True,
     train: bool = False,
     farm_runs: FarmRuns = 0,
     allow_catalyst: bool = False,
 ) -> dict:
-    """SPENDS SANITY. Push uncleared stages in unlock order with Box-matched scripts to earn
-    Originite Prime: navigate, auto formation, battle, verify three stars, try another script on
-    defeat, skip stages with no playable script. Never uses sanity potions or Originite."""
+    """SPENDS SANITY. Push every stage that still grants Originite Prime (normal, 突袭, S, then
+    磨难/险地) in unlock order: open the stage, skip it if it already shows three stars, otherwise
+    clear it with a Box-matched script (borrowing one support unit if needed), verify three stars,
+    try another script on defeat, skip stages with no playable script. Skipped stages cost no
+    sanity and do not count toward max_stages. Never uses sanity potions or Originite."""
     kinds = ["main", "raid", "sub"] + (["tough", "hard"] if include_hard else [])
     arguments = {"max_stages": max_stages, "max_sanity": max_sanity, "allow_support": allow_support,
                  "allow_inferred": allow_inferred, "train": train, "farm_runs": farm_runs,
-                 "allow_catalyst": allow_catalyst, "kinds": kinds}
+                 "allow_catalyst": allow_catalyst, "kinds": kinds, "assume_skills": assume_skills}
     result = manager.once(request_id, "push_stages", arguments, manager.push)
     memory.log(f"push_stages: {result.get('status')}, +{result.get('originite_earned')} 源石, "
                f"~{result.get('sanity_spent_estimate')} 理智")

@@ -60,7 +60,8 @@ class AlternativesTest(Isolated):
                    "opers": [{"name": "甲", "skill": 3, "requirements": {"skill_level": 10}}]}
         box = {"乙": {"id": "char_b", "elite": 2}, "丙": {"id": "char_c"}, "丁": {"id": "char_d"}}
         rules = alternatives.automatic_rules(content, box, Path(), CHARS, SKILLS)
-        self.assertEqual([r["replacement"]["name"] for r in rules], ["乙", "丙"])
+        # 丙 is two rarities lower than the 6-star source, so only 乙 qualifies.
+        self.assertEqual([r["replacement"]["name"] for r in rules], ["乙"])
         first = rules[0]["replacement"]
         # Source skill 3 is automatic; 乙's automatic skill is its second one.
         self.assertEqual((first["skill"], first["requirements"], first["role"]),
@@ -70,10 +71,38 @@ class AlternativesTest(Isolated):
         content = {"stage_name": "x", "opers": [{"name": "甲", "skill": 2}]}
         rules = alternatives.automatic_rules(content, {"乙": {"id": "char_b"}}, Path(), CHARS, SKILLS)
         self.assertEqual(rules[0]["replacement"]["skill"], 1)
+        skill_less = {**CHARS, "char_e": char("戊", 6, "fastshot")}
+        rules = alternatives.automatic_rules(content, {"戊": {"id": "char_e"}}, Path(), skill_less, SKILLS)
+        self.assertEqual(rules, [])
 
     def test_owned_operator_needs_no_rule(self):
         content = {"stage_name": "x", "opers": [{"name": "甲", "skill": 1}]}
         self.assertEqual(alternatives.automatic_rules(content, {"甲": {}, "乙": {}}, Path(), CHARS), [])
+
+    def test_under_trained_operator_is_replaced_and_script_rewritten(self):
+        from maa_manager import planner
+
+        spec = {"name": "甲", "skill": 3, "requirements": {"elite": 2}}
+        content = {"stage_name": "x", "opers": [spec],
+                   "actions": [{"type": "Deploy", "name": "甲"}, {"type": "Skill", "name": "甲"}]}
+        box = {"甲": {"id": "char_a", "elite": 1}, "乙": {"id": "char_b", "elite": 2, "role": "Sniper"}}
+        rules = alternatives.automatic_rules(content, box, Path(), CHARS, SKILLS)
+        self.assertEqual([r["replacement"]["name"] for r in rules], ["乙"])
+        self.assertIn("under-trained", rules[0]["reason"])
+        plan = planner.plan_candidate(content, box, rules)
+        self.assertEqual(plan["status"], "ready")
+        self.assertEqual({a["name"] for a in plan["script"]["actions"]}, {"乙"})
+
+    def test_unknown_skill_rank_can_be_assumed(self):
+        from maa_manager import planner
+
+        content = {"stage_name": "x", "actions": [{"type": "SpeedUp"}],
+                   "opers": [{"name": "甲", "skill": 2, "requirements": {"skill_level": 7}}]}
+        box = {"甲": {"elite": 2}}
+        self.assertEqual(planner.plan_candidate(content, box, [])["status"], "blocked")
+        plan = planner.plan_candidate(content, box, [], assume_skills=True)
+        self.assertEqual((plan["status"], plan["gaps"]), ("ready", []))
+        self.assertEqual(plan["assumptions"][0]["field"], "skill_level")
 
 
 def record(*names, ident=7, stage_id="main_01-07"):
@@ -247,14 +276,29 @@ class ProgressTest(Isolated):
             return {"status": "completed", "outcome": "three_stars", "id": 1,
                     "battles": [{"outcome": "three_stars"}]}
 
+        opened = {"status": "opened", "stars": 0, "errors": []}
         with patch.object(manager, "_roster", return_value={}), \
+                patch.object(native, "open_stage", return_value=opened), \
                 patch.object(manager, "run_stage", side_effect=clear) as run:
             result = manager.push(10, 1000)
         self.assertEqual([c.args[0] for c in run.call_args_list], ["main_01-01", "main_01-02"])
         self.assertEqual((result["status"], result["originite_earned"]), ("nothing_pending", 1))
         with patch.object(manager, "_roster", return_value={}), \
+                patch.object(native, "open_stage", return_value=opened), \
                 patch.object(manager, "run_stage", side_effect=clear):
             self.assertEqual(manager.push(10, 0)["status"], "sanity_budget_reached")
+
+    def test_push_skips_stages_that_already_have_three_stars(self):
+        def opened(nav):
+            return {"status": "opened", "stars": 3 if nav in ("1-1", "1-2") else 0, "errors": []}
+
+        with patch.object(manager, "_roster", return_value={}), \
+                patch.object(native, "open_stage", side_effect=opened), \
+                patch.object(manager, "run_stage", return_value={"status": "blocked", "battles": []}) as run:
+            result = manager.push(1, 1000)
+        self.assertEqual(result["already_three_stars"], ["主线 1-1", "主线 1-2"])
+        self.assertEqual(run.call_args_list[0].args[0], "main_01-03")
+        self.assertIn("main_01-02", progress.load()["cleared"])
 
     def test_defeat_tries_next_script(self):
         outcomes = iter(["failed", "three_stars"])

@@ -65,7 +65,9 @@ def _min_elite(spec):
     return max(0, req.get("elite", 0), spec.get("skill", 0) - 1, implicit)
 
 
-def _gaps(spec, box):
+def _gaps(spec, box, assume=False):
+    """Requirement gaps. With ``assume``, ranks and modules that the Box cannot know (OperBox
+    does not read them) become non-blocking "assumed" gaps instead of "unknown" ones."""
     name = spec["name"]
     if name not in box:
         return [_gap(name, "owned", False, True, "missing")]
@@ -140,6 +142,8 @@ def _gaps(spec, box):
             gaps.append(
                 _gap(name, "skill", None, "selected skill for mastery", "unknown")
             )
+        elif actual is None and assume:
+            gaps.append(_gap(name, "skill_level", None, rank, "assumed", skill=skill))
         else:
             minimum("skill_level", actual, rank, skill=skill)
 
@@ -153,7 +157,10 @@ def _gaps(spec, box):
             if modules is None
             else _number(modules.get(str(module), 0), "module level", 0, 3)
         )
-        minimum("module_level", current, max(1, mod_level), module=module)
+        if current is None and assume:
+            gaps.append(_gap(name, "module_level", None, max(1, mod_level), "assumed", module=module))
+        else:
+            minimum("module_level", current, max(1, mod_level), module=module)
     elif mod_level > 0:
         gaps.append(
             _gap(name, "module", module, "specific module for module_level", "unknown")
@@ -170,7 +177,7 @@ def _gaps(spec, box):
     return gaps
 
 
-def _options(content, box, substitutions):
+def _options(content, box, substitutions, assume=False):
     for field in ("opers", "groups"):
         if not isinstance(content.get(field, []), list):
             raise ValueError(f"{field} must be an array")
@@ -223,7 +230,7 @@ def _options(content, box, substitutions):
                 choices.append((mapped, "substitution", spec["name"]))
         result = []
         for spec, source, original in choices:
-            gaps = _gaps(spec, box)
+            gaps = _gaps(spec, box, assume)
             result.append(
                 dict(
                     slot=slot,
@@ -240,7 +247,8 @@ def _options(content, box, substitutions):
 
 def _cost(choice):
     # Lexicographic objectives for an entire team of at most 12 slots.
-    gaps = choice["gaps"]
+    assumed = sum(g["kind"] == "assumed" for g in choice["gaps"])
+    gaps = [g for g in choice["gaps"] if g["kind"] != "assumed"]
     blocked = any(g["kind"] != "training" for g in gaps)
     amount = sum(
         max(0, g["required"] - (1 if g.get("after_promotion") else g["actual"]))
@@ -253,6 +261,7 @@ def _cost(choice):
         + 10**8 * bool(gaps)
         + 10**5 * len(gaps)
         + 50 * amount
+        + 1000 * assumed
         + int(choice["source"] == "substitution")
     )
 
@@ -367,7 +376,8 @@ def _rewrite(script, groups, selected, box, tokens=frozenset()):
     return issues
 
 
-def plan_candidate(content: dict, box: dict, substitutions: list, tokens=frozenset()) -> dict:
+def plan_candidate(content: dict, box: dict, substitutions: list, tokens=frozenset(),
+                   assume_skills: bool = False) -> dict:
     """Return ready/training/blocked and a rewritten script only when ready.
 
     ``tokens`` names summons (e.g. 令's “弦惊”) that actions may deploy without a slot.
@@ -386,7 +396,7 @@ def plan_candidate(content: dict, box: dict, substitutions: list, tokens=frozens
         or not all(isinstance(a, dict) for a in actions)
     ):
         raise ValueError("expected a nonempty Copilot actions array")
-    slots, options = _options(content, box, substitutions)
+    slots, options = _options(content, box, substitutions, assume_skills)
     selected = _assign(slots, options)
     assignments = []
     gaps = []
@@ -416,6 +426,8 @@ def plan_candidate(content: dict, box: dict, substitutions: list, tokens=frozens
         # Scripts without a team (e.g. SkillDaemon idling) rely on the in-game formation,
         # so the Box cannot tell whether they will work.
         gaps.append(_gap("-", "team", None, "listed operators", "unverifiable"))
+    assumptions = [g for g in gaps if g["kind"] == "assumed"]
+    gaps = [g for g in gaps if g["kind"] != "assumed"]
     status = (
         "blocked"
         if any(g["kind"] != "training" for g in gaps)
@@ -423,7 +435,7 @@ def plan_candidate(content: dict, box: dict, substitutions: list, tokens=frozens
         if gaps
         else "ready"
     )
-    result = dict(status=status, assignments=assignments, gaps=gaps)
+    result = dict(status=status, assignments=assignments, gaps=gaps, assumptions=assumptions)
     if status == "ready":
         result["script"] = script
     return result

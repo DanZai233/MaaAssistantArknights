@@ -15,7 +15,7 @@ import time
 from . import gamedata
 
 ORIGINITE = "4002"
-_ID = re.compile(r"^(main|sub|tough|hard)_(\d+)-(\d+(?:-\d+)?)(#f#)?$")
+_ID = re.compile(r"^(main|sub|tough|hard)_(\d+)-(\d+(?:-\d+)?)(#f#|#s)?$")
 KIND_LABEL = {"main": "主线", "raid": "突袭", "sub": "支线", "tough": "磨难/险地", "hard": "磨难/险地"}
 
 
@@ -45,7 +45,8 @@ def _kind(stage_id: str, stage: dict) -> str | None:
         return None
     family = match.group(1)
     if family == "main":
-        return "raid" if match.group(4) else "main"
+        # #f# is 突袭 (chapters 0-9); #s is 险地, the hard mode of chapter 15 onwards.
+        return {"#f#": "raid", "#s": "hard"}.get(match.group(4), "main")
     if family == "hard" and stage["code"].startswith("H"):
         return "main"  # H5-1 style story stages share the normal map
     return family

@@ -92,7 +92,7 @@ def _tokens():
     return frozenset(v["name"] for k, v in chars.items() if k.startswith("token_") and v.get("name"))
 
 
-def _evaluate(records, box, infer, support=False):
+def _evaluate(records, box, infer, support=False, assume=False):
     rules = _local_json("MAA_SUBSTITUTIONS_FILE", [])
     tokens = _tokens()
     result, errors = [], []
@@ -105,8 +105,13 @@ def _evaluate(records, box, infer, support=False):
     for record in records:
         try:
             content = record["content"]
-            extra = automatic_rules(content, box, gamedata.resource_dir(), chars, skills) if infer else []
-            plan = planner.plan_candidate(content, box, rules + extra, tokens)
+            extra = automatic_rules(content, box, gamedata.resource_dir(), chars, skills, assume) if infer else []
+            plan = planner.plan_candidate(content, box, rules + extra, tokens, assume)
+            if extra:
+                # Substitutes must not displace a better plan, e.g. borrowing the exact operator.
+                plain = planner.plan_candidate(content, box, rules, tokens, assume)
+                if _tier(plain, support) < _tier(plan, support):
+                    plan, extra = plain, []
             applied = [(a["original"], a["name"]) for a in plan["assignments"] if a["source"] == "substitution"]
             proposed = [r for r in extra if (r["source"], r["replacement"]["name"]) in applied]
             result.append({**record, **plan, "inferred": proposed, "action_count": len(content["actions"]),
@@ -149,11 +154,12 @@ def search(stage, limit=10):
     } for r in records]
 
 
-def plan_stage(stage, box=None, limit=10, use_model=False, allow_inferred=False, allow_support=False):
+def plan_stage(stage, box=None, limit=10, use_model=False, allow_inferred=False, allow_support=False,
+               assume_skills=True):
     records = copilots.search(stage, gamedata.resource_dir(), limit)
     if not records:
         return {"stage": stage, "selected": None, "candidates": [], "reason": "no matching published scripts"}
-    ranked, errors = _evaluate(records, _roster(box), allow_inferred, allow_support)
+    ranked, errors = _evaluate(records, _roster(box), allow_inferred, allow_support, assume_skills)
     selected, selection = _choose(ranked, use_model, allow_support) if ranked else (None, None)
     return {"stage": stage, "selected": selected["id"] if selected else None, "selection": selection,
             "candidates": [_public(c) for c in ranked], "invalid": errors}
@@ -207,17 +213,23 @@ def _target(candidate):
 
 def _nav(candidate):
     """Fight navigation name: hard-mode maps (磨难 / 险地) need the -HARD suffix."""
-    stage_id, code = candidate["stage_id"].removesuffix("#f#"), candidate["stage_code"]
-    if stage_id.startswith("tough_") or (stage_id.startswith("hard_") and not code.startswith("H")):
+    raw, code = candidate["stage_id"], candidate["stage_code"]
+    stage_id = raw.removesuffix("#f#")
+    if (raw.endswith("#s") or stage_id.startswith("tough_")
+            or (stage_id.startswith("hard_") and not code.startswith("H"))):
         return f"{code}-HARD"
     return code
 
 
-def _battle(candidate, support=False):
-    """Open the stage, then let Copilot form the team and play the script."""
-    opened = native.open_stage(_nav(candidate))
-    if opened["status"] != "opened":
-        return {"status": "navigation_failed", "data": {"outcome": "not_started"}, "errors": opened["errors"]}
+def _battle(candidate, support=False, preopened=False):
+    """Open the stage (unless already open), then let Copilot form the team and play."""
+    if not preopened:
+        opened = native.open_stage(_nav(candidate))
+        if opened["status"] != "opened":
+            return {"status": "navigation_failed", "data": {"outcome": "not_started"},
+                    "errors": opened["errors"]}
+        if opened.get("stars") == 3:
+            return {"status": "completed", "data": {"outcome": "already_three_stars"}, "errors": []}
     with TemporaryDirectory() as folder:
         path = Path(folder) / "copilot.json"
         path.write_text(json.dumps(candidate["script"], ensure_ascii=False), encoding="utf-8")
@@ -230,18 +242,18 @@ def _battle(candidate, support=False):
         return native.run_task("Copilot", params)
 
 
-def _fight(candidate, record, box, infer, support):
+def _fight(candidate, record, box, infer, support, preopened=False, assume=False):
     """Battle with a ready script, or borrow the single absentee. None when not playable."""
     if candidate["status"] == "ready":
-        return _battle(candidate), None, candidate
+        return _battle(candidate, preopened=preopened), None, candidate
     if _tier(candidate, support) == 1:
-        borrowed = _with_support(record, candidate, box, infer)
+        borrowed = _with_support(record, candidate, box, infer, assume)
         if borrowed is not None:
-            return _battle(borrowed, support=True), candidate["gaps"][0]["operator"], borrowed
+            return _battle(borrowed, True, preopened), candidate["gaps"][0]["operator"], borrowed
     return None, None, candidate
 
 
-def _with_support(record, candidate, box, infer):
+def _with_support(record, candidate, box, infer, assume=False):
     """Rewrite the script as if the single absentee were owned, so MaaCore can borrow it."""
     missing = candidate["gaps"][0]["operator"]
     chars = json.loads((gamedata.resource_dir() / "battle_data.json").read_bytes())["chars"]
@@ -249,7 +261,7 @@ def _with_support(record, candidate, box, infer):
     borrowed = {"id": identifier, "elite": 2, "level": 90, "skill_level": 7, "potential": 6,
                 "skills": {"1": 10, "2": 10, "3": 10}, "modules": {str(i): 3 for i in range(1, 6)},
                 "role": ROLE.get(chars.get(identifier, {}).get("profession"))}
-    ranked, _ = _evaluate([record], {**box, missing: borrowed}, infer)
+    ranked, _ = _evaluate([record], {**box, missing: borrowed}, infer, assume=assume)
     return ranked[0] if ranked and ranked[0]["status"] == "ready" else None
 
 
@@ -369,14 +381,15 @@ def cultivate(name, goal, farm_runs, allow_catalyst=False):
 
 
 def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_catalyst=False,
-              allow_support=False, attempts=2, box=None):
+              allow_support=False, attempts=2, box=None, preopened=False, assume_skills=True):
     """Clear one stage: pick the best script, optionally train, battle, and on a defeat try the
-    next playable script (up to ``attempts`` battles). Three-star clears update story progress."""
+    next playable script (up to ``attempts`` battles). Three-star clears update story progress;
+    a stage that already shows three stars is recorded and left alone."""
     records = copilots.search(stage, gamedata.resource_dir(), limit)
     if not records:
         return {"status": "no_script", "stage": stage}
     box = box if box is not None else _roster(None, live=True)
-    ranked, errors = _evaluate(records, box, allow_inferred, allow_support)
+    ranked, errors = _evaluate(records, box, allow_inferred, allow_support, assume_skills)
     if not ranked:
         return {"status": "no_valid_script", "invalid": errors}
     chosen, selection = _choose(ranked, use_model, allow_support)
@@ -387,15 +400,21 @@ def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_c
     used_total = 0
     result = {"stage": stage, "selection": selection, "history": history, "battles": tried}
     while True:
-        battle, borrowed, played = _fight(chosen, by_id[chosen["id"]], box, allow_inferred, allow_support)
+        battle, borrowed, played = _fight(chosen, by_id[chosen["id"]], box, allow_inferred, allow_support,
+                                          preopened and not tried, assume_skills)
         if battle is not None:
             outcome = battle["data"].get("outcome", "unknown")
             tried.append({"id": chosen["id"], "status": battle["status"], "outcome": outcome,
-                          "support": borrowed, "inferred": chosen["inferred"], "errors": battle.get("errors")})
-            progress.record(played["stage_id"], outcome)
+                          "support": borrowed, "errors": battle.get("errors"),
+                          "substitutions": [f"{r['source']} -> {r['replacement']['name']}"
+                                            for r in chosen["inferred"]],
+                          "assumed": [f"{g['operator']} {g['field']} {g['required']}"
+                                     for g in played.get("assumptions", [])]})
+            progress.record(played["stage_id"], "three_stars" if outcome == "already_three_stars" else outcome)
             final = {**result, "status": battle["status"], "outcome": outcome, "id": chosen["id"],
                      "team": played["assignments"], "farm_runs": used_total}
-            if outcome in ("three_stars", "not_started", "unknown") or len(tried) >= attempts:
+            if (outcome in ("three_stars", "already_three_stars", "not_started", "unknown")
+                    or len(tried) >= attempts):
                 return final
             # Defeat or fewer stars: try another script that is playable without training.
             done = {t["id"] for t in tried}
@@ -424,44 +443,70 @@ def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_c
         for operator, fact in proof.items():
             if operator in box:
                 _apply(box[operator], {k: v for k, v in fact.items() if k != "elite"})
-        ranked, errors = _evaluate([by_id[chosen["id"]]], box, allow_inferred, allow_support)
+        ranked, errors = _evaluate([by_id[chosen["id"]]], box, allow_inferred, allow_support, assume_skills)
         if not ranked:
             return {**result, "status": "invalid_after_scan", "invalid": errors, "farm_runs": used_total}
         chosen = ranked[0]
 
 
-def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=False, allow_support=True,
-         train=False, farm_runs=0, allow_catalyst=False, kinds=("main", "raid", "sub")):
+ALL_KINDS = ("main", "raid", "sub", "tough", "hard")
+
+
+def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True, allow_support=True,
+         train=False, farm_runs=0, allow_catalyst=False, kinds=ALL_KINDS, assume_skills=True):
     """Clear pending first-clear stages in unlock order to collect Originite Prime.
 
-    A stage without a playable script is skipped (stages that depend on it stay locked).
-    Stops after ``max_stages`` attempts, when the next battle would exceed ``max_sanity``,
-    or after two consecutive results that suggest the device is not where we expect.
+    Every candidate is opened first and its header read: stages that already have three stars
+    are recorded and skipped without spending sanity. A stage without a playable script is
+    skipped (stages that depend on it stay locked). Stops after ``max_stages`` battles, when
+    the next battle would exceed ``max_sanity``, or after two consecutive results suggesting
+    the device is not where we expect.
     """
     box = _roster(None, live=True)
-    results, skipped = [], set()
-    sanity = earned = trouble = 0
+    results, skipped, already = [], set(), []
+    sanity = earned = trouble = fought = 0
     status = "stage_limit_reached"
-    for _ in range(max_stages):
+    for _ in range(600):
+        if fought >= max_stages:
+            break
         stage = progress.next_stage(skipped, tuple(kinds))
         if stage is None:
             status = "nothing_pending"
             break
+        opened = native.open_stage(stage["nav"])
+        if opened["status"] != "opened":
+            skipped.add(stage["stage_id"])
+            results.append({"stage": stage["code"], "kind": progress.KIND_LABEL[stage["kind"]],
+                            "status": "navigation_failed"})
+            trouble += 1
+            if trouble >= 2:
+                status = "stopped_device_state"
+                break
+            continue
+        if opened.get("stars") == 3:
+            progress.record(stage["stage_id"], "three_stars")
+            already.append(f"{progress.KIND_LABEL[stage['kind']]} {stage['code']}")
+            trouble = 0
+            continue
         if sanity + (stage["sanity"] or 0) > max_sanity:
             status = "sanity_budget_reached"
             break
         outcome = run_stage(stage["stage_id"], limit, use_model, allow_inferred, train, farm_runs, allow_catalyst,
-                            allow_support, box=box)
+                            allow_support, box=box, preopened=True, assume_skills=assume_skills)
         farm_runs -= outcome.get("farm_runs", 0)
-        battles = outcome.get("battles", [])
-        sanity += (stage["sanity"] or 0) * len([b for b in battles if b["outcome"] != "not_started"])
+        battles = [b for b in outcome.get("battles", []) if b["outcome"] not in ("not_started",
+                                                                                 "already_three_stars")]
+        fought += 1 if battles else 0
+        sanity += (stage["sanity"] or 0) * len(battles)
         row = {"stage": stage["code"], "kind": progress.KIND_LABEL[stage["kind"]], "status": outcome["status"],
-               "outcome": outcome.get("outcome"), "script": outcome.get("id"), "battles": len(battles)}
+               "outcome": outcome.get("outcome"), "script": outcome.get("id"), "battles": len(battles),
+               "support": next((b["support"] for b in battles if b.get("support")), None),
+               "substitutions": next((b["substitutions"] for b in battles if b.get("substitutions")), [])}
         if outcome.get("gaps"):
             row["gaps"] = outcome["gaps"][:5]
         results.append(row)
-        if outcome.get("outcome") == "three_stars":
-            earned += 1
+        if outcome.get("outcome") in ("three_stars", "already_three_stars"):
+            earned += outcome.get("outcome") == "three_stars"
             trouble = 0
             continue
         skipped.add(stage["stage_id"])
@@ -469,8 +514,8 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=False
         if trouble >= 2:
             status = "stopped_device_state"
             break
-    return {"status": status, "originite_earned": earned, "sanity_spent_estimate": sanity,
-            "stages": results, "remaining": progress.pending(5)}
+    return {"status": status, "originite_earned": earned, "sanity_spent_estimate": sanity, "battles": fought,
+            "stages": results, "already_three_stars": already, "remaining": progress.pending(5, tuple(kinds))}
 
 
 def locked(fn, *args, **kwargs):
