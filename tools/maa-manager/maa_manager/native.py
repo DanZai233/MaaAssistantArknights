@@ -20,6 +20,7 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -170,6 +171,25 @@ class _Session:
         pressing Back and can quit the game, so it is not used.)"""
         client = os.environ.get("MAA_CLIENT_TYPE", "Official")
         self.run("StartUp", {"client_type": client, "start_game": True}, 600)
+
+    def tap(self, x: int, y: int) -> None:
+        """Tap a point given in 1280x720 coordinates through adb (device resolution aware)."""
+        _, width, height = self.capture()
+        address = os.environ.get("MAA_ADB_ADDRESS", "127.0.0.1:5555")
+        sx, sy = self._device_size or (width, height)
+        subprocess.run([_adb(), "-s", address, "shell", "input", "tap",
+                        str(int(x * sx / 1280)), str(int(y * sy / 720))], timeout=20, check=False)
+
+    _device_size: tuple[int, int] | None = None
+
+    def device_size(self) -> tuple[int, int]:
+        if self._device_size is None:
+            address = os.environ.get("MAA_ADB_ADDRESS", "127.0.0.1:5555")
+            out = subprocess.run([_adb(), "-s", address, "shell", "wm", "size"], capture_output=True,
+                                 text=True, timeout=20).stdout
+            numbers = [int(n) for n in out.split(":")[-1].strip().split("x")] if "x" in out else [1280, 720]
+            self._device_size = (max(numbers), min(numbers))  # the game runs in landscape
+        return self._device_size
 
     def capture(self) -> tuple[bytes, int, int]:
         """Fresh screenshot as raw BGR bytes plus width and height."""
@@ -419,6 +439,12 @@ def open_stage(code: str, timeout: float = 240) -> dict:
             result = _session.run("Fight", params, timeout, stop_on=STAGE_DETAIL_STEPS)
         if result["status"] != "reached":
             return {"status": "navigation_failed", "stage": code, "errors": result["errors"]}
+        if result.get("reached") in ("StartButton1", "BattleStartPre"):
+            # Fight clicked 开始行动 before it could be stopped (no auto-deploy box to stop at):
+            # the squad screen is open. The in-game back arrow returns to the stage detail.
+            time.sleep(2)
+            _session.device_size()
+            _session.tap(47, 37)
         time.sleep(2)  # let the detail panel finish its animation
         stars = None
         reward = False
