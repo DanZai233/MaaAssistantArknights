@@ -39,23 +39,30 @@ MAA 现成的能力：干员识别（OperBox，读取精英化、等级、潜能
 
 ## 安装
 
+> **完整说明书：[docs/使用说明.md](docs/使用说明.md)**（安装、首次试跑、各场景用法、状态含义、常见问题、卸载）
+
 ```bash
 cd tools/maa-manager
-python3.12 -m venv .venv && .venv/bin/pip install -e .
-export DEEPSEEK_API_KEY=sk-...        # Agent、联网搜索、模型选作业需要
+./install.sh             # 自动寻找 Python 3.11+，创建 .venv，生成 ~/.maa-box-manager/config.env
+./install.sh --codex     # 同时注册到 Codex：MCP 服务 arknights + skill arknights-strategist
+./install.sh --claude    # 同时注册到 Claude Code
+.venv/bin/maa-manager doctor --connect --fetch   # 自检，并下载官方数据表
 ```
 
-首次使用时会把固定版本的官方数据表下载到 `~/.maa-box-manager/`。也可以用 `MAA_GAMEDATA_DIR` 指向一个已经下载好的目录。
+配置写在 `~/.maa-box-manager/config.env` 中（由 Codex 或 Claude 启动的 MCP 服务拿不到 shell 里 export 的环境变量）。真实环境变量优先于配置文件。
 
-| 环境变量 | 默认值 | 说明 |
+**Skill**：`skill/arknights-strategist/` 是给 Codex 或 Claude 使用的 skill，描述了何时触发、工作流程、工具表和安全规则。安装脚本会把其中的 `{{MAA_MANAGER}}` 替换为本机路径，并把攻略手册和使用说明复制到 `references/`。
+
+| 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `MAA_CORE_DIR` | `/Applications/MAA.app/Contents/Frameworks` | libMaaCore 所在目录 |
 | `MAA_RESOURCE_DIR` | `/Applications/MAA.app/Contents/Resources/resource` | MAA 资源目录 |
 | `MAA_ADB_PATH` | 自动探测（BlueStacks、MuMu、PATH） | adb 路径 |
 | `MAA_ADB_ADDRESS` | `127.0.0.1:5555` | 模拟器地址 |
 | `MAA_TOUCH_MODE` | `maatouch` | `minitouch`、`maatouch` 或 `adb` |
-| `MAA_MANAGER_DIR` | `~/.maa-box-manager` | 缓存、记忆、运行记录、MaaCore 日志 |
+| `DEEPSEEK_API_KEY` | 无 | Agent、联网搜索、模型选作业 |
 | `DEEPSEEK_MODEL` | `deepseek-flash` | Agent 使用的模型 |
+| `MAA_MANAGER_DIR` | `~/.maa-box-manager` | 状态目录（只能通过环境变量设置） |
 
 ## 使用
 

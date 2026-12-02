@@ -20,6 +20,10 @@ def main(argv=None):
     commands.add_parser("serve", help="启动 stdio MCP 服务")
     commands.add_parser("tools", help="列出全部工具")
 
+    doctor = commands.add_parser("doctor", help="检查环境：MAA、adb、数据表、密钥、模拟器连接")
+    doctor.add_argument("--connect", action="store_true", help="顺便测试连接模拟器")
+    doctor.add_argument("--fetch", action="store_true", help="下载缺少的官方数据表")
+
     push = commands.add_parser("push", help="推还没三星的关卡攒源石（不需要大模型）")
     push.add_argument("--stages", type=int, default=10, help="本次最多尝试的关卡数，默认 10")
     push.add_argument("--sanity", type=int, default=120, help="理智预算，默认 120")
@@ -33,11 +37,18 @@ def main(argv=None):
     tool.add_argument("arguments", nargs="?", default="{}", help="JSON 参数")
 
     args = parser.parse_args(argv)
+    from .gamedata import load_config
+
+    load_config()
     if args.command == "serve":
         from .server import main as serve
 
         serve()
         return 0
+    if args.command == "doctor":
+        from .doctor import run
+
+        return run(connect=args.connect, fetch=args.fetch)
     from . import server
 
     if args.command == "tools":

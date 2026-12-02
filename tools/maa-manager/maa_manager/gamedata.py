@@ -18,6 +18,25 @@ def state_dir() -> Path:
     return Path(os.environ.get("MAA_MANAGER_DIR", "~/.maa-box-manager")).expanduser()
 
 
+def load_config() -> None:
+    """Read KEY=VALUE lines from <state dir>/config.env; real environment variables win.
+
+    MCP servers started by desktop apps do not inherit shell exports, so settings such as
+    MAA_ADB_ADDRESS or DEEPSEEK_API_KEY live in this file.
+    """
+    path = state_dir() / "config.env"
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip().strip('"').strip("'")
+        if key.strip() and value:
+            os.environ.setdefault(key.strip(), value)
+
+
 def resource_dir() -> Path:
     path = Path(os.environ.get("MAA_RESOURCE_DIR", "/Applications/MAA.app/Contents/Resources/resource")).expanduser()
     if (path / "resource").is_dir():

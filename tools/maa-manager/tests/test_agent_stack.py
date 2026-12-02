@@ -285,6 +285,18 @@ class IntelTest(Isolated):
 
 
 class KnowledgeTest(unittest.TestCase):
+    def test_config_file_fills_missing_environment(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"MAA_MANAGER_DIR": folder,
+                                                                           "MAA_TOUCH_MODE": "adb"}):
+            Path(folder, "config.env").write_text(
+                "# comment\nMAA_ADB_ADDRESS='127.0.0.1:16384'\nMAA_TOUCH_MODE=maatouch\nDEEPSEEK_API_KEY=\n")
+            os.environ.pop("MAA_ADB_ADDRESS", None)
+            os.environ.pop("DEEPSEEK_API_KEY", None)
+            gamedata.load_config()
+            self.assertEqual(os.environ["MAA_ADB_ADDRESS"], "127.0.0.1:16384")
+            self.assertEqual(os.environ["MAA_TOUCH_MODE"], "adb")
+            self.assertNotIn("DEEPSEEK_API_KEY", os.environ)
+
     def test_render_templates(self):
         board = [{"key": "attack@atk_scale", "value": 1.1}, {"key": "times", "value": 5.0}]
         text = "<@ba.vup>{times}</>连射，攻击力提升至{attack@atk_scale:0%}，减少{-times}"

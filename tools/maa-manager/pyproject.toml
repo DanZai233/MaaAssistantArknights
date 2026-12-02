@@ -13,7 +13,7 @@ dependencies = ["mcp>=1.12,<2", "filelock>=3.13,<4"]
 maa-manager = "maa_manager.__main__:main"
 
 [tool.setuptools]
-packages = ["maa_manager"]
+packages = ["maa_manager", "maa_manager.knowledge"]
 
 [tool.setuptools.package-data]
 maa_manager = ["knowledge/*.md"]
