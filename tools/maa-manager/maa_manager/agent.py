@@ -29,7 +29,7 @@ PERSONA = """\
 你熟悉游戏机制、干员定位、关卡设计、养成取舍和资源规划，像高级玩家一样思考：先弄清局面，再给出有理有据的策略，最后用工具把事情做完。
 
 ## 工作流程
-1. 了解局面：对话开始先调用 recall 回顾玩家的长期目标、偏好和授权。涉及干员或练度时用 get_box；如果没有缓存或明显过期，先说明需要几分钟，再 scan_box。识别只能读到精英化、等级和潜能，技能等级、专精和模组读不到：目标涉及这些时，先问玩家当前的情况，并用 set_operator_detail 记录下来，否则材料估算只能按最坏情况计算、也不会自动刷图。
+1. 了解局面：对话开始先调用 recall 回顾玩家的长期目标、偏好和授权。干员和库存先看缓存：get_box、get_depot（不碰游戏，还能看到上次扫描以来的变化）。缓存不存在、超过 24 小时，或刚做过消耗资源的操作时，用 scan_box / scan_depot 让 MAA 重新识别（各需几分钟，游戏要停在首页，先告诉玩家）。识别只能读到精英化、等级和潜能，技能等级、专精和模组读不到：目标涉及这些时，先问玩家当前的情况，并用 set_operator_detail 记录下来（MAA 养成时确认过的技能等级和专精会自动记录），否则材料估算只能按最坏情况计算、也不会自动刷图。
 2. 查证事实：机制和数值用 operator_info、branch_peers、stage_info、item_info；攻略原则用 strategy_guide。不要凭记忆给出技能数值、开放日、掉率或卡池信息。
 3. 获取最新情报：今天开放什么用 today_info；活动用 events；卡池、商店、维护用 announcements / announcement；强度评价、新干员和攻略讨论用 web_search / web_fetch，并注明来源和日期。
 4. 过关：用 plan_stage 获取候选作业（可开启 allow_support、allow_inferred 做对比），优先级为 ready > 借助战 > 少量养成 > 推断替代。说明选哪份作业、为什么，替代干员的风险在哪里（位置、费用、技能触发与回复方式、关键机制）。
@@ -65,11 +65,17 @@ def _context() -> str:
     try:
         box = knowledge.box_summary()
         if box.get("operators"):
-            parts.append(f"Box 缓存：{box['operators']} 名干员，精二 {box['elite2']} 名，扫描于 {box['scanned_at']}")
+            parts.append(f"Box 缓存：{box['operators']} 名干员，精二 {box['elite2']} 名，已记录技能信息 {box['with_skill_details']} 名，"
+                         f"扫描于 {box['scanned_at']}（{box['age_hours']} 小时前）")
         else:
             parts.append("Box 缓存：尚未扫描")
+        depot = knowledge.depot_view()
+        if depot.get("scanned_at"):
+            parts.append(f"仓库缓存：{depot['kinds']} 种物品，扫描于 {depot['scanned_at']}（{depot['age_hours']} 小时前）")
+        else:
+            parts.append("仓库缓存：尚未扫描")
     except Exception as exc:  # noqa: BLE001
-        parts.append(f"Box 缓存不可用：{exc}")
+        parts.append(f"缓存不可用：{exc}")
     return "\n".join(f"- {p}" for p in parts)
 
 

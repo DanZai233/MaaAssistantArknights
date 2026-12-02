@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from pathlib import Path
 
 from . import gamedata
@@ -260,19 +259,60 @@ def guide(query: str = "", limit: int = 3) -> list[dict]:
     return [{"file": f, "section": t, "text": b} for _, f, t, b in scored[:limit]]
 
 
-def box_summary() -> dict:
-    from . import manager
+KEY_RESOURCES = {"4001": "龙门币", "4002": "至纯源石", "4003": "合成玉", "7003": "寻访凭证", "7004": "十连寻访凭证",
+                 "4006": "采购凭证", "32001": "芯片助剂", "mod_unlock_token": "模组数据块",
+                 "3301": "技巧概要·卷1", "3302": "技巧概要·卷2", "3303": "技巧概要·卷3"}
+
+
+def depot_view(query: str = "", history_of: str | None = None) -> dict:
+    """Cached depot: key resources, search, change since the previous scan, one item's trend."""
+    from . import cultivation, manager, records
+
+    depot = manager._local_json("MAA_DEPOT_FILE", {}, "depot")
+    if not depot:
+        return {"scanned_at": None, "note": "尚未扫描仓库，调用 scan_depot（游戏需停在首页）"}
+    items = _items()
+    key = {name: depot.get(i, "未识别") for i, name in KEY_RESOURCES.items()}
+    key["经验（作战记录折算）"] = sum(depot.get(k, 0) * v for k, v in cultivation.EXP.items())
+    key["理智药（合计）"] = sum(c for i, c in depot.items() if items.get(i, {}).get("itemType") == "AP_SUPPLY")
+    result = {"scanned_at": records.scanned_at("depot"), "age_hours": records.age_hours("depot"),
+              "kinds": len(depot), "key_resources": key,
+              "note": "龙门币、源石、合成玉显示在顶栏，仓库识别不一定包含；“未识别”不等于 0"}
+    if query.strip():
+        result["matches"] = {items.get(i, {}).get("name", i): c for i, c in depot.items()
+                             if query in items.get(i, {}).get("name", i)}
+    change = records.last_change("depot")
+    if change:
+        deltas = sorted(change["changes"].items(), key=lambda kv: -abs(kv[1]))[:30]
+        result["since_previous_scan"] = {"from": change["from"], "to": change["to"],
+                                         "changes": {items.get(i, {}).get("name", i): d for i, d in deltas}}
+    if history_of:
+        result["trend"] = {"item": history_of, "points": records.trend("depot", item_id(history_of))}
+    return result
+
+
+def box_summary(operator: str | None = None) -> dict:
+    from . import manager, records
 
     box = manager._local_json("MAA_BOX_FILE", {}, "box")
     if not box:
-        return {"operators": 0, "note": "尚未扫描 Box"}
+        return {"operators": 0, "note": "尚未扫描 Box，调用 scan_box（游戏需停在首页）"}
+    if operator:
+        record = box.get(operator)
+        if record is None:
+            raise ValueError(f"Box 中没有 {operator}")
+        return {"operator": operator, "record": record, "scanned_at": records.scanned_at("box"),
+                "history": records.trend("box", operator, 10)}
     elite2 = sorted((r for r in box.values() if r.get("elite") == 2),
                     key=lambda r: (-(r.get("rarity") or 0), -(r.get("level") or 0)))
-    path = gamedata.state_dir() / "box.json"
-    scanned = time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)) if path.is_file() else None
-    return {"operators": len(box), "elite2": len(elite2),
-            "six_star_elite2": [r["name"] for r in elite2 if r.get("rarity") == 6][:40],
-            "scanned_at": scanned}
+    result = {"operators": len(box), "elite2": len(elite2),
+              "six_star_elite2": [r["name"] for r in elite2 if r.get("rarity") == 6][:40],
+              "with_skill_details": sum(1 for r in box.values() if "skill_level" in r or "skills" in r),
+              "scanned_at": records.scanned_at("box"), "age_hours": records.age_hours("box")}
+    change = records.last_change("box")
+    if change and change["changes"]:
+        result["since_previous_scan"] = {**change, "changes": change["changes"][:30]}
+    return result
 
 
 def dumps(value) -> str:

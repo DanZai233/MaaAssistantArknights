@@ -18,12 +18,10 @@ def _cache(name):
     return gamedata.state_dir() / f"{name}.json"
 
 
-def _save(name, data):
-    path = _cache(name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+def _save(name, data, history=True):
+    from . import records
+
+    records.save(name, data, history)
 
 
 def _local_json(env, default, cache=None):
@@ -275,6 +273,49 @@ def _training_status(outcome):
     return "completed"
 
 
+def training_facts(details):
+    """Lower bounds proven by OperProgress. Reported values are the plan targets, so only a
+    successful step proves them; a started mastery (PrerequisiteTraining) proves nothing yet."""
+    facts = {}
+    for detail in details:
+        name = detail.get("name")
+        if not name or detail.get("result") != "Success":
+            continue
+        fact = facts.setdefault(name, {})
+        if "elite" in detail:
+            fact["elite"] = max(fact.get("elite", 0), detail["elite"])
+        if "skill_level" in detail:
+            fact["skill_level"] = max(fact.get("skill_level", 1), detail["skill_level"])
+        if "skill_mastery" in detail and detail.get("result_detail") in ("Completed", "AlreadySatisfied"):
+            for index, mastery in enumerate(detail["skill_mastery"], 1):
+                if mastery:
+                    fact.setdefault("skills", {})[str(index)] = 7 + mastery
+    return facts
+
+
+def _apply(record, fact):
+    if fact.get("elite", 0) > (record.get("elite") or 0):
+        record["elite"], record["level"] = fact["elite"], 1  # promotion resets the level
+    if "skill_level" in fact:
+        record["skill_level"] = max(record.get("skill_level") or 1, fact["skill_level"])
+        record["skills"] = {k: max(v, fact["skill_level"]) for k, v in record.get("skills", {}).items()}
+    for index, rank in fact.get("skills", {}).items():
+        record.setdefault("skills", {})[index] = max(record.get("skills", {}).get(index, 0), rank)
+
+
+def _persist_training(outcome):
+    """Write proven training into the cached Box so later plans start from the truth."""
+    facts = training_facts(outcome.get("data", {}).get("details", []))
+    if not facts or not _cache("box").is_file():
+        return facts
+    box = json.loads(_cache("box").read_bytes())
+    for name, fact in facts.items():
+        if name in box:
+            _apply(box[name], fact)
+    _save("box", box, history=False)
+    return facts
+
+
 def _train(name, goal, box, farm_budget, history, allow_catalyst=False):
     previous = None
     used = 0
@@ -315,6 +356,7 @@ def _train(name, goal, box, farm_budget, history, allow_catalyst=False):
             return {"status": "manual" if plan["manual"] else "already_satisfied", "plan": plan}, used
         outcome = native.run_task("OperProgress", {"plans": [plan["native_plan"]]})
         status = _training_status(outcome)
+        _persist_training(outcome)
         history.append({"operation": "train", "operator": name, "plan": plan["native_plan"],
                         "status": status, "details": outcome["data"].get("details", [])})
         return {"status": status, "result": outcome, "plan": plan}, used
@@ -324,20 +366,6 @@ def cultivate(name, goal, farm_runs, allow_catalyst=False):
     history = []
     step, used = _train(name, goal, _roster(None, live=True), farm_runs, history, allow_catalyst)
     return {**step, "farm_runs": used, "history": history}
-
-
-def _observed(step, name, proof):
-    """Only explicit native evidence can supplement fields missing from OperBox."""
-    for detail in step.get("result", {}).get("data", {}).get("details", []):
-        if detail.get("name") != name or detail.get("result") != "Success":
-            continue
-        if "skill_level" in detail:
-            proof.setdefault(name, {})["skill_level"] = detail["skill_level"]
-        if detail.get("result_detail") == "AlreadySatisfied" and "skill_mastery" in detail:
-            skills = proof.setdefault(name, {}).setdefault("skills", {})
-            for index, mastery in enumerate(detail["skill_mastery"], 1):
-                if mastery:
-                    skills[str(index)] = 7 + mastery
 
 
 def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_catalyst=False,
@@ -390,15 +418,12 @@ def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_c
         if step["status"] not in ("completed", "already_satisfied"):
             return {**result, **{k: v for k, v in step.items() if k != "result"}, "gaps": chosen["gaps"],
                     "farm_runs": used_total}
-        _observed(step, name, proof)
+        for operator, fact in training_facts(step.get("result", {}).get("data", {}).get("details", [])).items():
+            proof[operator] = {**proof.get(operator, {}), **fact}
         box = _roster(None, live=True)
-        for operator, observed in proof.items():
+        for operator, fact in proof.items():
             if operator in box:
-                if "skill_level" in observed:
-                    box[operator]["skill_level"] = observed["skill_level"]
-                    box[operator]["skills"] = {k: max(v, observed["skill_level"])
-                                               for k, v in box[operator].get("skills", {}).items()}
-                box[operator].setdefault("skills", {}).update(observed.get("skills", {}))
+                _apply(box[operator], {k: v for k, v in fact.items() if k != "elite"})
         ranked, errors = _evaluate([by_id[chosen["id"]]], box, allow_inferred, allow_support)
         if not ranked:
             return {**result, "status": "invalid_after_scan", "invalid": errors, "farm_runs": used_total}

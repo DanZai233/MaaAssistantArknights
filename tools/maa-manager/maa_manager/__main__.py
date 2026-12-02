@@ -24,6 +24,10 @@ def main(argv=None):
     doctor.add_argument("--connect", action="store_true", help="顺便测试连接模拟器")
     doctor.add_argument("--fetch", action="store_true", help="下载缺少的官方数据表")
 
+    scan = commands.add_parser("scan", help="用 MAA 识别干员和仓库并记录（游戏需停在首页）")
+    scan.add_argument("--box", action="store_true", help="只扫干员")
+    scan.add_argument("--depot", action="store_true", help="只扫仓库")
+
     push = commands.add_parser("push", help="推还没三星的关卡攒源石（不需要大模型）")
     push.add_argument("--stages", type=int, default=10, help="本次最多尝试的关卡数，默认 10")
     push.add_argument("--sanity", type=int, default=120, help="理智预算，默认 120")
@@ -58,6 +62,15 @@ def main(argv=None):
         return 0
     if args.command == "tool":
         result = server.call(args.name, json.loads(args.arguments))
+        print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
+        return 0
+    if args.command == "scan":
+        both = not (args.box or args.depot)
+        result = {}
+        if both or args.box:
+            result["box"] = server.call("scan_box", {})
+        if both or args.depot:
+            result["depot"] = server.call("scan_depot", {})
         print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
         return 0
     if args.command == "push":

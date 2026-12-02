@@ -28,7 +28,7 @@ MAA 现成的能力：干员识别（OperBox，读取精英化、等级、潜能
 ```text
            DeepSeek ─┐                       ┌─ Claude / Cursor / 任意 MCP 客户端
                      ▼                       ▼
-              agent.py（参谋 Agent）    server.py（stdio MCP，27 个工具 + strategist prompt）
+              agent.py（参谋 Agent）    server.py（stdio MCP，28 个工具 + strategist prompt）
                      └──────────┬────────────┘
    knowledge.py  intel.py  memory.py │ manager.py ── copilots.py（作业站）
    官方数据解读   实时情报   长期记忆   │    │          planner.py（Box 校验、编队分配、改写作业）
@@ -97,7 +97,8 @@ maa-manager serve                      # stdio MCP 服务
 | 知识（只读） | `operator_info`、`branch_peers`、`item_info`、`stage_info`、`strategy_guide` |
 | 情报（只读） | `today_info`、`farm_options`、`events`、`announcements`、`announcement`、`web_search`、`web_fetch` |
 | 记忆 | `recall`、`remember`、`forget` |
-| Box 与规划 | `get_box`、`scan_box`、`scan_depot`、`set_operator_detail`、`search_copilots`、`plan_stage`、`cultivation_plan` |
+| 库存与练度记录 | `get_box`、`get_depot`（读记录，含历史变化）、`scan_box`、`scan_depot`（用 MAA 识别）、`set_operator_detail` |
+| 规划 | `search_copilots`、`plan_stage`、`cultivation_plan` |
 | 执行（消耗资源） | `cultivate`、`run_stage`、`push_stages` |
 | 推图进度 | `push_plan`、`declare_progress` |
 

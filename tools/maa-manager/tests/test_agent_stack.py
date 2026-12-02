@@ -272,6 +272,52 @@ class ProgressTest(Isolated):
         self.assertIn("main_01-01", progress.load()["cleared"])
 
 
+class RecordsTest(Isolated):
+    def setUp(self):
+        super().setUp()
+        items = {"30013": {"name": "固源岩组"}, "2004": {"name": "高级作战记录"}, "4006": {"name": "采购凭证"},
+                 "ap_supply_lt_100": {"name": "应急理智顶液", "itemType": "AP_SUPPLY"}}
+        tables = patch.dict(gamedata._loaded, {"item_table": {"items": items}})
+        tables.start()
+        self.addCleanup(tables.stop)
+
+    def test_depot_history_changes_and_trend(self):
+        manager._save("depot", {"30013": 10, "2004": 5, "ap_supply_lt_100": 2})
+        manager._save("depot", {"30013": 4, "2004": 5, "4006": 90, "ap_supply_lt_100": 2})
+        view = knowledge.depot_view("固源", "固源岩组")
+        key = view["key_resources"]
+        self.assertEqual((key["龙门币"], key["采购凭证"]), ("未识别", 90))
+        self.assertEqual((key["经验（作战记录折算）"], key["理智药（合计）"]), (10000, 2))
+        self.assertEqual(view["matches"], {"固源岩组": 4})
+        self.assertEqual(view["since_previous_scan"]["changes"], {"固源岩组": -6, "采购凭证": 90})
+        self.assertEqual([p["value"] for p in view["trend"]["points"]], [10, 4])
+
+    def test_box_history_ignores_manual_edits(self):
+        manager._save("box", {"甲": {"elite": 1, "level": 50, "potential": 1}})
+        manager._save("box", {"甲": {"elite": 2, "level": 1, "potential": 1},
+                              "乙": {"elite": 0, "level": 1, "potential": 1}})
+        manager._save("box", {"甲": {"elite": 2, "level": 1, "potential": 1, "skill_level": 7}}, history=False)
+        summary = knowledge.box_summary()
+        changes = {c["operator"]: c for c in summary["since_previous_scan"]["changes"]}
+        self.assertEqual(changes["甲"]["fields"], {"elite": [1, 2], "level": [50, 1]})
+        self.assertEqual(changes["乙"]["change"], "new")
+        self.assertEqual(knowledge.box_summary("甲")["record"]["skill_level"], 7)
+
+    def test_training_results_are_persisted(self):
+        manager._save("box", {"甲": {"elite": 1, "level": 70, "skills": {"3": 7}}})
+        outcome = {"data": {"details": [
+            {"name": "甲", "result": "Success", "result_detail": "Completed", "elite": 2},
+            {"name": "甲", "result": "Success", "result_detail": "Completed", "skill_level": 7},
+            {"name": "甲", "result": "Success", "result_detail": "PrerequisiteTraining", "skill_mastery": [0, 0, 3]},
+            {"name": "甲", "result": "Success", "result_detail": "Completed", "skill_mastery": [1, 0, 0]},
+        ]}}
+        manager._persist_training(outcome)
+        record = json.loads((gamedata.state_dir() / "box.json").read_bytes())["甲"]
+        self.assertEqual((record["elite"], record["level"], record["skill_level"]), (2, 1, 7))
+        # The started mastery 3 is not proven; the completed mastery 1 of skill 1 is.
+        self.assertEqual(record["skills"], {"3": 7, "1": 8})
+
+
 class IntelTest(Isolated):
     def test_server_day_and_weekly_opening(self):
         wednesday = dt.datetime(2026, 12, 2, 3, 59, tzinfo=intel.CN)

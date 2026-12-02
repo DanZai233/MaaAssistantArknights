@@ -55,6 +55,12 @@ def run(connect: bool = False, fetch: bool = False) -> int:
     _line(True if has_key else None, "DEEPSEEK_API_KEY",
           "已设置" if has_key else "未设置：agent、联网搜索、模型选作业不可用；推图、抄作业、养成不受影响")
     _line(None, "状态目录", str(gamedata.state_dir()))
+    from . import records
+
+    for name, label in (("box", "干员记录"), ("depot", "仓库记录")):
+        stamp = records.scanned_at(name)
+        _line(None, label, f"扫描于 {stamp}（{records.age_hours(name)} 小时前，历史 {len(records.snapshots(name))} 次）"
+              if stamp else "尚未扫描，运行 maa-manager scan")
     address = os.environ.get("MAA_ADB_ADDRESS", "127.0.0.1:5555")
     _line(None, "模拟器地址", f"{address}，触控模式 {os.environ.get('MAA_TOUCH_MODE', 'maatouch')}")
 

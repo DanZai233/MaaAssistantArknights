@@ -33,7 +33,8 @@ description: >-
 | 物品、关卡、刷图效率、今天开放什么 | `item_info`、`stage_info`、`farm_options`、`today_info` | 否 |
 | 活动、公告、攻略与强度讨论 | `events`、`announcements`、`announcement`、`web_search`、`web_fetch` | 否 |
 | 攻略原则 | `strategy_guide` | 否 |
-| Box 与仓库 | `get_box`、`scan_box`、`scan_depot`、`set_operator_detail` | 扫描时会操作 |
+| Box 与仓库（读记录） | `get_box`、`get_depot`（含数据新旧、上次扫描以来的变化、单个物品的走势） | 否 |
+| Box 与仓库（用 MAA 识别） | `scan_box`、`scan_depot`、`set_operator_detail` | 扫描时会操作，不消耗资源 |
 | 选作业 | `search_copilots`、`plan_stage` | 否 |
 | 养成规划 | `cultivation_plan` | 否 |
 | 推图进度 | `push_plan`、`declare_progress` | 否 |
@@ -42,7 +43,7 @@ description: >-
 ## 标准流程
 
 ### 1. 了解局面
-- 先 `recall`。涉及干员时用 `get_box`；没有缓存或已过期时，告诉玩家需要几分钟，再 `scan_box`（游戏要停在首页）。
+- 先 `recall`。干员和库存先用 `get_box`、`get_depot` 读记录；记录不存在、超过 24 小时，或刚做过消耗资源的操作时，告诉玩家需要几分钟，再用 `scan_box` / `scan_depot` 让 MAA 重新识别（游戏要停在首页）。记录保存在 `~/.maa-box-manager/`，并保留历史快照，可以回答“这周花了多少龙门币”“上次之后练了谁”。
 - OperBox 只能识别精英化、等级和潜能。目标涉及技能等级、专精或模组时，先问玩家当前情况，再用 `set_operator_detail` 记录。
 
 ### 2. 推图攒源石（最常见的需求）

@@ -153,10 +153,21 @@ def forget(section: str, key: str) -> dict:
 # ------------------------------------------------------------------ Box & strategies
 
 @mcp.tool()
-def get_box() -> dict:
-    """Summary of the cached operator Box: count, Elite 2 operators and scan time.
-    Use operator_info for one operator's recorded training."""
-    return knowledge.box_summary()
+def get_box(operator: Annotated[str | None, Field(description="Only this operator")] = None) -> dict:
+    """Cached operator Box without touching the game: count, Elite 2 operators, scan time and age,
+    changes since the previous scan (promotions, level-ups, new operators); or one operator's
+    record (incl. skill ranks / masteries / modules) and its history."""
+    return knowledge.box_summary(operator)
+
+
+@mcp.tool()
+def get_depot(
+    query: Annotated[str, Field(description="Filter items by name, e.g. 芯片 / 技巧概要")] = "",
+    history_of: Annotated[str | None, Field(description="Item name or ID to show across past scans")] = None,
+) -> dict:
+    """Cached depot without touching the game: key resources (LMD, Originite, Orundum, tickets,
+    certificates, EXP, sanity potions), name search, changes since the previous scan, item trend."""
+    return knowledge.depot_view(query, history_of)
 
 
 @mcp.tool()
@@ -169,9 +180,9 @@ def scan_box() -> dict:
 
 @mcp.tool()
 def scan_depot() -> dict:
-    """Recognize depot items in the game and refresh the cache. Returns item name -> count."""
-    depot = manager.locked(manager.scan_depot)
-    return knowledge.named_counts(depot)
+    """Recognize depot items in the game with MAA, store them with history, return the overview."""
+    manager.locked(manager.scan_depot)
+    return knowledge.depot_view()
 
 
 @mcp.tool()
@@ -199,7 +210,7 @@ def set_operator_detail(
         if any(not 0 <= v <= 3 for v in modules.values()):
             raise ValueError("module levels are 0..3")
         record["modules"] = {**record.get("modules", {}), **modules}
-    manager._save("box", box)
+    manager._save("box", box, history=False)
     return record
 
 
