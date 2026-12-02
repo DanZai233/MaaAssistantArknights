@@ -18,7 +18,9 @@ mcp = FastMCP(
         "Arknights automation through MaaCore. Knowledge and intel tools are read-only. Tools that "
         "take a request_id operate the game and may spend sanity, materials and LMD: repeating the "
         "same request_id returns the stored result instead of acting twice. Never raise farm_runs, "
-        "set allow_catalyst or use paid resources without the user's consent. Use the "
+        "set allow_catalyst or use paid resources without the user's consent. Never restore sanity with "
+        "Originite; when a tool returns out_of_sanity, ask the player to choose potions (and how many) "
+        "or waiting, every time. Use the "
         "'arknights_strategist' prompt for a senior-player persona."
     ),
 )
@@ -31,6 +33,9 @@ Stage = Annotated[str, Field(description="Stage code, name or ID, e.g. '1-7', '�
                                          "Append '@raid' for challenge mode.")]
 RequestId = Annotated[str, Field(description="Idempotency key, 1-80 letters, digits, '-' or '_'")]
 FarmRuns = Annotated[int, Field(ge=0, le=100, description="Maximum battles spent farming materials")]
+Potions = Annotated[int, Field(ge=0, le=50, description=(
+    "Sanity potions MAA may use when sanity runs out. Default 0. Only set after asking the player in "
+    "this conversation and getting a number. Originite Prime is never used to restore sanity."))]
 Limit = Annotated[int, Field(ge=1, le=20)]
 Operator = Annotated[str, Field(description="Operator name in Simplified Chinese, e.g. 能天使")]
 
@@ -266,11 +271,13 @@ def cultivate(
     farm_runs: FarmRuns = 0,
     allow_catalyst: Annotated[bool, Field(description="Allow buying chip catalysts with purchase "
                                                       "certificates for 5/6-star Elite 2")] = False,
+    sanity_potions: Potions = 0,
 ) -> dict:
     """SPENDS RESOURCES. Farm missing materials (within farm_runs) on open stages, then promote /
     raise skills / start mastery with MaaCore OperProgress. Levels inside a phase are manual."""
     goal = _goal(elite, level, skill, skill_level)
-    arguments = {"name": operator, "goal": goal, "farm_runs": farm_runs, "allow_catalyst": allow_catalyst}
+    arguments = {"name": operator, "goal": goal, "farm_runs": farm_runs, "allow_catalyst": allow_catalyst,
+                 "sanity_potions": sanity_potions}
     result = manager.once(request_id, "cultivate", arguments, manager.cultivate)
     memory.log(f"cultivate {operator} {goal}: {result.get('status')}, farm runs {result.get('farm_runs')}")
     return result
@@ -290,12 +297,13 @@ def run_stage(
     allow_catalyst: bool = False,
     assume_skills: Annotated[bool, Field(description="Treat skill ranks / modules the Box does not record as met "
                                               "(OperBox cannot read them); listed as assumptions")] = True,
+    sanity_potions: Potions = 0,
 ) -> dict:
     """SPENDS RESOURCES. Scan the Box, choose the best strategy, optionally train the team, then
     clear the stage with MaaCore Copilot (auto formation, optional support unit)."""
     arguments = {"stage": stage, "limit": limit, "use_model": use_model, "allow_inferred": allow_inferred,
                  "train": train, "farm_runs": farm_runs, "allow_catalyst": allow_catalyst,
-                 "allow_support": allow_support, "assume_skills": assume_skills}
+                 "allow_support": allow_support, "assume_skills": assume_skills, "sanity_potions": sanity_potions}
     result = manager.once(request_id, "run_stage", arguments, manager.run_stage)
     memory.log(f"run_stage {stage}: {result.get('status')} {result.get('outcome', '')} script {result.get('id')}")
     return result
@@ -342,16 +350,20 @@ def push_stages(
     train: bool = False,
     farm_runs: FarmRuns = 0,
     allow_catalyst: bool = False,
+    sanity_potions: Potions = 0,
 ) -> dict:
     """SPENDS SANITY. Push every stage that still grants Originite Prime (normal, 突袭, S, then
     磨难/险地) in unlock order: open the stage, skip it if it already shows three stars, otherwise
     clear it with a Box-matched script (borrowing one support unit if needed), verify three stars,
     try another script on defeat, skip stages with no playable script. Skipped stages cost no
-    sanity and do not count toward max_stages. Never uses sanity potions or Originite."""
+    sanity and do not count toward max_stages. Never uses Originite; potions only up to
+    sanity_potions. When sanity runs out it stops with status out_of_sanity and ask_user: ask the
+    player whether to use potions (how many) or wait, then call again."""
     kinds = ["main", "raid", "sub"] + (["tough", "hard"] if include_hard else [])
     arguments = {"max_stages": max_stages, "max_sanity": max_sanity, "allow_support": allow_support,
                  "allow_inferred": allow_inferred, "train": train, "farm_runs": farm_runs,
-                 "allow_catalyst": allow_catalyst, "kinds": kinds, "assume_skills": assume_skills}
+                 "allow_catalyst": allow_catalyst, "kinds": kinds, "assume_skills": assume_skills,
+                 "sanity_potions": sanity_potions}
     result = manager.once(request_id, "push_stages", arguments, manager.push)
     memory.log(f"push_stages: {result.get('status')}, +{result.get('originite_earned')} 源石, "
                f"~{result.get('sanity_spent_estimate')} 理智")

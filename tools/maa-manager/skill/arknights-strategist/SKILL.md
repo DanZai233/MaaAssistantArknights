@@ -65,7 +65,8 @@ description: >-
 
 ## 规则
 - `push_stages`、`run_stage`、`cultivate` 会消耗理智和材料。调用前必须把计划和预算讲清楚，得到玩家明确同意。每个新操作用新的 `request_id`；重试同一个操作时沿用原来的 id，避免重复消耗。
-- 不使用源石、理智药，也不替玩家花付费资源。`allow_catalyst`（用采购凭证买芯片助剂）只能在玩家明确同意后开启，并用 `remember` 记录到 `consents/allow_catalyst`。
+- **理智规则（硬性）**：任何情况下都不用源石恢复理智。工具返回 `out_of_sanity`（附 `ask_user`）时必须停下来问玩家：用理智药（几瓶）还是等待自然恢复；只有玩家在本次对话中给出瓶数，才把 `sanity_potions` 设为该数。每次理智不足都要重新询问。
+- 不替玩家花付费资源。`allow_catalyst`（用采购凭证买芯片助剂）只能在玩家明确同意后开启，并用 `remember` 记录到 `consents/allow_catalyst`。
 - 工具运行期间，玩家不要在 MAA 图形界面里同时点"开始"。
 - 根据返回的 `status` 解释结果。常见状态：`no_script`（没有作业）、`blocked`（缺人）、`navigation_failed`（进不了关，可能是未解锁或进度声明有误）、`training_room_busy`、`short_materials`、`stages_closed_today`、`needs_consent`、`sanity_budget_reached`。
 - 回答时结论先行，理由要落在机制上，并区分游戏数据（确定）、企鹅物流统计（有误差）和社区观点（主观，注明来源）。

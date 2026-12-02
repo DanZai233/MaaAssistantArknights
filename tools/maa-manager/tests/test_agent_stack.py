@@ -167,10 +167,15 @@ class TrainingTest(Isolated):
             [{"status": "completed", "data": {"times": 2}}, {"status": "completed", "data": {"times": 1}},
              success])
         self.assertEqual((step["status"], used), ("completed", 3))
-        self.assertEqual(run.call_args_list[0].args, ("Fight", {"stage": "1-7", "times": 5}))
+        self.assertEqual(run.call_args_list[0].args, ("Fight", {"stage": "1-7", "times": 5, "medicine": 0, "stone": 0}))
         self.assertEqual([h["operation"] for h in history], ["farm", "farm", "train"])
 
     def test_stops_without_progress_closed_stage_and_consent(self):
+        step, *_ = self.train([plan([farm(3)])], [{"status": "completed", "data": {"times": 0}}])
+        self.assertEqual(step["status"], "out_of_sanity")
+        self.assertIn("ask_user", step)
+        step, _, _, run = self.train([plan([farm(3)])], [{"status": "completed", "data": {"times": 0}}])
+        self.assertEqual(run.call_args.args[1]["stone"], 0)
         step, *_ = self.train([plan([farm(3)]), plan([farm(3)])], [{"status": "completed", "data": {"times": 5}}])
         self.assertEqual(step["status"], "no_observed_drop")
         step, *_ = self.train([plan([farm(3, open_now=False)])], [])
@@ -206,6 +211,22 @@ class TrainingTest(Isolated):
 
 
 class NativeTest(unittest.TestCase):
+    def test_originite_is_never_spent(self):
+        with self.assertRaisesRegex(native.MaaError, "源石"):
+            native.run_task("Fight", {"stage": "1-7", "stone": 1})
+        self.assertEqual(native._no_originite("Fight", {"stage": "1-7"}),
+                         {"stage": "1-7", "stone": 0, "medicine": 0})
+
+    def test_sanity_prompt_and_potions_are_detected(self):
+        def started(*names):
+            return [(native.SUB_TASK_START, {"subtask": "ProcessTask", "details": {"task": n}}) for n in names]
+
+        empty = native.summarize("Copilot", started("BattleStartPre", "Copilot@UseStone", "CloseStonePage"))
+        self.assertEqual((empty["data"]["outcome"], empty["data"]["potions_used"]), ("out_of_sanity", 0))
+        potion = native.summarize("Copilot", started("BattleStartPre@UseMedicine", "MedicineConfirm",
+                                                    "Copilot@EndOfAction", "Copilot@StageDrops-Stars-3"))
+        self.assertEqual((potion["data"]["outcome"], potion["data"]["potions_used"]), ("three_stars", 1))
+
     def test_battle_outcome_from_pipeline_steps(self):
         def started(*names):
             return [(native.SUB_TASK_START, {"subtask": "ProcessTask", "details": {"task": n}}) for n in names]
@@ -299,6 +320,19 @@ class ProgressTest(Isolated):
         self.assertEqual(result["already_three_stars"], ["主线 1-1", "主线 1-2"])
         self.assertEqual(run.call_args_list[0].args[0], "main_01-03")
         self.assertIn("main_01-02", progress.load()["cleared"])
+
+    def test_push_stops_and_asks_when_sanity_runs_out(self):
+        opened = {"status": "opened", "stars": 0, "errors": []}
+        empty = {"status": "out_of_sanity", "outcome": "out_of_sanity", "ask_user": "...",
+                 "battles": [{"outcome": "out_of_sanity", "potions_used": 0}]}
+        with patch.object(manager, "_roster", return_value={}), \
+                patch.object(native, "open_stage", return_value=opened), \
+                patch.object(manager, "run_stage", return_value=empty) as run:
+            result = manager.push(10, 1000)
+        run.assert_called_once()
+        self.assertEqual(result["status"], "out_of_sanity")
+        self.assertIn("理智药", result["ask_user"])
+        self.assertIn("不会用源石", result["ask_user"])
 
     def test_defeat_tries_next_script(self):
         outcomes = iter(["failed", "three_stars"])
@@ -432,6 +466,14 @@ class AgentTest(Isolated):
         results = [json.loads(m["content"]) for m in bot.messages if m["role"] == "tool"]
         self.assertIn("预算", results[0]["error"])
         self.assertEqual(results[1]["status"], "denied_by_user")
+
+    def test_unattended_agent_cannot_use_potions(self):
+        bot = self.make([reply(calls=[("push_stages", {"sanity_potions": 2})]), reply("好")],
+                        approve=agent.approve_all)
+        with patch.object(server, "call") as call:
+            bot.ask("继续推图")
+        call.assert_not_called()
+        self.assertIn("理智药", json.loads(bot.messages[3]["content"])["error"])
 
     def test_approved_spending_reduces_budget(self):
         bot = self.make([reply(calls=[("cultivate", {"operator": "甲", "farm_runs": 5})]), reply("完成")],

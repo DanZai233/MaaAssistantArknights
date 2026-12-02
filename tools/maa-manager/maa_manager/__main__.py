@@ -35,6 +35,8 @@ def main(argv=None):
     push.add_argument("--no-inferred", action="store_true", help="不用同分支干员替代（默认会替代缺失或练度不够的干员）")
     push.add_argument("--strict-skills", action="store_true", help="技能等级/模组未知时不当作满足")
     push.add_argument("--no-hard", action="store_true", help="不打磨难/险地（默认会打）")
+    push.add_argument("--potions", type=int, default=0,
+                      help="理智不足时最多使用几瓶理智药，默认 0（任何情况下都不会使用源石）")
     push.add_argument("--plan", action="store_true", help="只列出待推关卡，不执行")
 
     tool = commands.add_parser("tool", help="直接调用一个工具")
@@ -83,7 +85,7 @@ def main(argv=None):
             arguments.update(request_id=f"cli-push-{time.strftime('%Y%m%d%H%M%S')}", max_stages=args.stages,
                              max_sanity=args.sanity, allow_support=not args.no_support,
                              allow_inferred=not args.no_inferred,
-                             assume_skills=not args.strict_skills)
+                             assume_skills=not args.strict_skills, sanity_potions=args.potions)
         print(json.dumps(server.call(name, arguments), ensure_ascii=False, indent=1, default=str))
         return 0
 

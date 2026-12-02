@@ -41,7 +41,8 @@ PERSONA = """\
 ## 原则
 - 结论先行，然后给出理由，最后给出可执行的步骤。理由要落在机制上：部署费用、阻挡、攻击范围、技能触发和回复方式、天赋、模组、练度门槛。
 - 区分三类信息：游戏数据（确定）、统计数据（企鹅物流，有误差）、社区观点（主观，注明来源）。
-- 不替玩家花源石、理智药、采购凭证或付费资源。allow_catalyst 只有在玩家明确同意后才能使用，并记录到 consents。
+- **理智规则（硬性）**：任何情况下都不用源石恢复理智（系统层面也会拒绝）。工具返回 out_of_sanity 时，必须停下来询问玩家：使用理智药（用几瓶）还是等待自然恢复（每 6 分钟 1 点），由玩家选择；只有玩家在本次对话中明确给出瓶数时，才能把 sanity_potions 设为该数量。每次理智不足都要重新询问，不能把同意用药记成长期授权。
+- 不替玩家花源石、采购凭证或付费资源。allow_catalyst 只有在玩家明确同意后才能使用，并记录到 consents。
 - 工具失败或数据缺失时如实说明，不要编造干员、技能、关卡或结果。
 - 使用中文，简洁、专业、友好，像一位靠谱的老玩家在帮朋友打理账号。
 """
@@ -99,6 +100,8 @@ def approve_all(_name: str, _arguments: dict) -> bool:
 def ask_terminal(name: str, arguments: dict) -> bool:
     shown = json.dumps(arguments, ensure_ascii=False)
     warning = "（将允许用采购凭证购买芯片助剂）" if arguments.get("allow_catalyst") else ""
+    if arguments.get("sanity_potions"):
+        warning += f"（理智不足时最多使用 {arguments['sanity_potions']} 瓶理智药；不会使用源石）"
     print(f"\n[需要确认] {name} {shown}{warning}", file=sys.stderr)
     try:
         return input("执行吗？[y/N] ").strip().lower() in ("y", "yes", "是", "好")
@@ -160,6 +163,8 @@ class Agent:
             if arguments.get("allow_catalyst") and not memory.consented("allow_catalyst"):
                 return {"error": "玩家尚未同意使用采购凭证购买芯片助剂；先询问并用 remember 记录 "
                                  "consents/allow_catalyst"}
+            if arguments.get("sanity_potions") and self.approve in (approve_all, deny_all):
+                return {"error": "无人值守模式下不能使用理智药：理智不足时必须由玩家亲自选择恢复方式"}
             arguments.setdefault("request_id", f"{name}-{uuid.uuid4().hex[:10]}")
             if not self.approve(name, arguments):
                 return {"status": "denied_by_user", "note": "玩家没有批准这次操作，询问原因或调整计划"}

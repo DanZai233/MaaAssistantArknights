@@ -41,6 +41,8 @@ SUB_TASK_EXTRA_INFO = 20003
 
 # Fight reaches these steps once the stage detail page of the requested stage is open.
 STAGE_DETAIL_STEPS = frozenset({"UsePrts", "UsePrts-StageSN", "StartButton1", "BattleStartPre"})
+# Steps that only appear when sanity runs out (potion page, Originite page or their dialogs).
+SANITY_STEPS = ("UseMedicine", "MedicineConfirm", "UseStone", "StoneConfirm", "NoStone", "CloseStonePage")
 
 TIMEOUTS = {"OperBox": 900, "Depot": 600, "Fight": 3600, "Copilot": 3600, "OperProgress": 3600}
 TASKS = frozenset(TIMEOUTS) | {"StartUp", "CloseDown"}
@@ -232,7 +234,17 @@ def battle_outcome(steps: list[str]) -> str:
         return "failed"
     if any("EndOfAction" in s for s in steps):
         return "not_three_stars"
+    if sanity_prompted(steps):
+        return "out_of_sanity"
     return "unknown"
+
+
+def sanity_prompted(steps: list[str]) -> bool:
+    return any(s.split("@")[-1].startswith(SANITY_STEPS) or s.startswith(SANITY_STEPS) for s in steps)
+
+
+def potions_used(steps: list[str]) -> int:
+    return sum(1 for s in steps if s.split("@")[-1] == "MedicineConfirm")
 
 
 def summarize(task: str, events: list[tuple[int, dict]]) -> dict:
@@ -251,8 +263,12 @@ def summarize(task: str, events: list[tuple[int, dict]]) -> dict:
         elif msg == SUB_TASK_EXTRA_INFO and isinstance(payload.get("details"), dict):
             infos.append((payload.get("what"), payload["details"]))
     data = extract(task, infos)
+    steps = _steps(events)
     if task == "Copilot":
-        data["outcome"] = battle_outcome(_steps(events))
+        data["outcome"] = battle_outcome(steps)
+    if task in ("Copilot", "Fight"):
+        data["potions_used"] = potions_used(steps)
+        data["sanity_prompt"] = sanity_prompted(steps)
     return {"status": status, "task": task, "data": data, "errors": errors[-20:]}
 
 
@@ -285,9 +301,19 @@ _lock = threading.Lock()
 atexit.register(_session.close)
 
 
+def _no_originite(task: str, params: dict) -> dict:
+    """House rule: Originite Prime is never spent on sanity. Potions only when asked for."""
+    if params.get("stone", 0):
+        raise MaaError("禁止使用源石恢复理智")
+    if task == "Fight":
+        params = {**params, "stone": 0, "medicine": params.get("medicine", 0)}
+    return params
+
+
 def run_task(task: str, params: dict, timeout: float | None = None) -> dict:
     if task not in TASKS:
         raise ValueError(f"Unsupported MaaCore task: {task}")
+    params = _no_originite(task, params)
     with _lock:
         result = _session.run(task, params, timeout or TIMEOUTS.get(task, 600))
     if task in ("OperBox", "Depot") and result["status"] == "completed" and not result["data"]:

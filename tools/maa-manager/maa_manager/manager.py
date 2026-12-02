@@ -12,6 +12,8 @@ from .gamedata import ROLE
 
 FARM_BATCH = 5
 CATALYST = "32001"  # 芯片助剂, bought with purchase certificates
+SANITY_CHOICE = ("理智不足，已停止，未使用源石（任何情况下都不会用源石恢复理智）。请询问玩家：使用理智药"
+                 "（需指定瓶数，通过 sanity_potions 传入）还是等待理智自然恢复（每 6 分钟 1 点）。")
 
 
 def _cache(name):
@@ -221,7 +223,7 @@ def _nav(candidate):
     return code
 
 
-def _battle(candidate, support=False, preopened=False):
+def _battle(candidate, support=False, preopened=False, potions=0):
     """Open the stage (unless already open), then let Copilot form the team and play."""
     if not preopened:
         opened = native.open_stage(_nav(candidate))
@@ -235,21 +237,22 @@ def _battle(candidate, support=False, preopened=False):
         path.write_text(json.dumps(candidate["script"], ensure_ascii=False), encoding="utf-8")
         entry = {"filename": str(path), "nav_name_override": candidate["stage_code"],
                  "is_raid": candidate["is_raid"]}
-        params = {"copilot_list": [entry], "formation": True, "use_sanity_potion": False}
+        # Potions only when the player chose them for this run; Originite is never used.
+        params = {"copilot_list": [entry], "formation": True, "use_sanity_potion": potions > 0}
         if support:
             # Borrow a friend's unit only when exactly one listed operator is missing.
             params["support_unit_usage"] = 1
         return native.run_task("Copilot", params)
 
 
-def _fight(candidate, record, box, infer, support, preopened=False, assume=False):
+def _fight(candidate, record, box, infer, support, preopened=False, assume=False, potions=0):
     """Battle with a ready script, or borrow the single absentee. None when not playable."""
     if candidate["status"] == "ready":
-        return _battle(candidate, preopened=preopened), None, candidate
+        return _battle(candidate, preopened=preopened, potions=potions), None, candidate
     if _tier(candidate, support) == 1:
         borrowed = _with_support(record, candidate, box, infer, assume)
         if borrowed is not None:
-            return _battle(borrowed, True, preopened), candidate["gaps"][0]["operator"], borrowed
+            return _battle(borrowed, True, preopened, potions), candidate["gaps"][0]["operator"], borrowed
     return None, None, candidate
 
 
@@ -328,7 +331,7 @@ def _persist_training(outcome):
     return facts
 
 
-def _train(name, goal, box, farm_budget, history, allow_catalyst=False):
+def _train(name, goal, box, farm_budget, history, allow_catalyst=False, potions=0):
     previous = None
     used = 0
     while True:
@@ -354,15 +357,17 @@ def _train(name, goal, box, farm_budget, history, allow_catalyst=False):
                 return {"status": "no_observed_drop", "plan": plan}, used
             previous = signature
             times = min(FARM_BATCH, farm_budget - used)
-            outcome = native.run_task("Fight", {"stage": target["stage"], "times": times})
+            outcome = native.run_task("Fight", {"stage": target["stage"], "times": times,
+                                                "medicine": potions, "stone": 0})
             runs = outcome["data"].get("times", 0)
+            potions = max(0, potions - outcome["data"].get("potions_used", 0))
             used += runs
             history.append({"operation": "farm", "stage": target["stage"], "item": target["name"],
                             "runs": runs, "status": outcome["status"]})
             if outcome["status"] != "completed":
                 return {"status": "farm_failed", "result": outcome}, used
-            if runs == 0:
-                return {"status": "out_of_sanity", "plan": plan}, used
+            if runs == 0 or (outcome["data"].get("sanity_prompt") and runs < times):
+                return {"status": "out_of_sanity", "ask_user": SANITY_CHOICE, "plan": plan}, used
             continue
         if plan["native_plan"] is None:
             return {"status": "manual" if plan["manual"] else "already_satisfied", "plan": plan}, used
@@ -374,14 +379,15 @@ def _train(name, goal, box, farm_budget, history, allow_catalyst=False):
         return {"status": status, "result": outcome, "plan": plan}, used
 
 
-def cultivate(name, goal, farm_runs, allow_catalyst=False):
+def cultivate(name, goal, farm_runs, allow_catalyst=False, sanity_potions=0):
     history = []
-    step, used = _train(name, goal, _roster(None, live=True), farm_runs, history, allow_catalyst)
+    step, used = _train(name, goal, _roster(None, live=True), farm_runs, history, allow_catalyst, sanity_potions)
     return {**step, "farm_runs": used, "history": history}
 
 
 def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_catalyst=False,
-              allow_support=False, attempts=2, box=None, preopened=False, assume_skills=True):
+              allow_support=False, attempts=2, box=None, preopened=False, assume_skills=True,
+              sanity_potions=0):
     """Clear one stage: pick the best script, optionally train, battle, and on a defeat try the
     next playable script (up to ``attempts`` battles). Three-star clears update story progress;
     a stage that already shows three stars is recorded and left alone."""
@@ -401,10 +407,12 @@ def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_c
     result = {"stage": stage, "selection": selection, "history": history, "battles": tried}
     while True:
         battle, borrowed, played = _fight(chosen, by_id[chosen["id"]], box, allow_inferred, allow_support,
-                                          preopened and not tried, assume_skills)
+                                          preopened and not tried, assume_skills, sanity_potions)
         if battle is not None:
             outcome = battle["data"].get("outcome", "unknown")
-            tried.append({"id": chosen["id"], "status": battle["status"], "outcome": outcome,
+            spent = battle["data"].get("potions_used", 0)
+            sanity_potions = max(0, sanity_potions - spent)
+            tried.append({"id": chosen["id"], "status": battle["status"], "outcome": outcome, "potions_used": spent,
                           "support": borrowed, "errors": battle.get("errors"),
                           "substitutions": [f"{r['source']} -> {r['replacement']['name']}"
                                             for r in chosen["inferred"]],
@@ -413,6 +421,8 @@ def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_c
             progress.record(played["stage_id"], "three_stars" if outcome == "already_three_stars" else outcome)
             final = {**result, "status": battle["status"], "outcome": outcome, "id": chosen["id"],
                      "team": played["assignments"], "farm_runs": used_total}
+            if outcome == "out_of_sanity":
+                return {**final, "status": "out_of_sanity", "ask_user": SANITY_CHOICE}
             if (outcome in ("three_stars", "already_three_stars", "not_started", "unknown")
                     or len(tried) >= attempts):
                 return final
@@ -432,7 +442,7 @@ def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_c
             return {**result, "status": "no_observed_training_progress", "gaps": chosen["gaps"],
                     "farm_runs": used_total}
         seen.add(fingerprint)
-        step, used = _train(name, goal, box, farm_runs - used_total, history, allow_catalyst)
+        step, used = _train(name, goal, box, farm_runs - used_total, history, allow_catalyst, sanity_potions)
         used_total += used
         if step["status"] not in ("completed", "already_satisfied"):
             return {**result, **{k: v for k, v in step.items() if k != "result"}, "gaps": chosen["gaps"],
@@ -453,7 +463,8 @@ ALL_KINDS = ("main", "raid", "sub", "tough", "hard")
 
 
 def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True, allow_support=True,
-         train=False, farm_runs=0, allow_catalyst=False, kinds=ALL_KINDS, assume_skills=True):
+         train=False, farm_runs=0, allow_catalyst=False, kinds=ALL_KINDS, assume_skills=True,
+         sanity_potions=0):
     """Clear pending first-clear stages in unlock order to collect Originite Prime.
 
     Every candidate is opened first and its header read: stages that already have three stars
@@ -492,7 +503,9 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
             status = "sanity_budget_reached"
             break
         outcome = run_stage(stage["stage_id"], limit, use_model, allow_inferred, train, farm_runs, allow_catalyst,
-                            allow_support, box=box, preopened=True, assume_skills=assume_skills)
+                            allow_support, box=box, preopened=True, assume_skills=assume_skills,
+                            sanity_potions=sanity_potions)
+        sanity_potions = max(0, sanity_potions - sum(b.get("potions_used", 0) for b in outcome.get("battles", [])))
         farm_runs -= outcome.get("farm_runs", 0)
         battles = [b for b in outcome.get("battles", []) if b["outcome"] not in ("not_started",
                                                                                  "already_three_stars")]
@@ -505,6 +518,9 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
         if outcome.get("gaps"):
             row["gaps"] = outcome["gaps"][:5]
         results.append(row)
+        if outcome.get("status") == "out_of_sanity":
+            status = "out_of_sanity"
+            break
         if outcome.get("outcome") in ("three_stars", "already_three_stars"):
             earned += outcome.get("outcome") == "three_stars"
             trouble = 0
@@ -514,7 +530,9 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
         if trouble >= 2:
             status = "stopped_device_state"
             break
-    return {"status": status, "originite_earned": earned, "sanity_spent_estimate": sanity, "battles": fought,
+    extra = {"ask_user": SANITY_CHOICE} if status == "out_of_sanity" else {}
+    return {**extra, "status": status, "originite_earned": earned, "sanity_spent_estimate": sanity,
+            "battles": fought, "potions_left": sanity_potions,
             "stages": results, "already_three_stars": already, "remaining": progress.pending(5, tuple(kinds))}
 
 
