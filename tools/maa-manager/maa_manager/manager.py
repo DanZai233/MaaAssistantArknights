@@ -476,7 +476,7 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
     box = _roster(None, live=True)
     results, skipped, already, story_needed = [], set(), [], []
     unreachable = set()
-    sanity = earned = trouble = fought = 0
+    sanity = earned = trouble = fought = nav_failures = 0
     status = "stage_limit_reached"
     for _ in range(600):
         if fought >= max_stages:
@@ -502,11 +502,12 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
             skipped.add(stage["stage_id"])
             results.append({"stage": stage["code"], "kind": progress.KIND_LABEL[stage["kind"]],
                             "status": "navigation_failed", "note": "本章该难度导航失败，已跳过整章"})
-            trouble += 1
-            if trouble >= 3:
+            nav_failures += 1
+            if nav_failures >= 4:
                 status = "stopped_device_state"
                 break
             continue
+        nav_failures = 0
         if opened.get("stars") == 3:
             progress.record(stage["stage_id"], "three_stars")
             already.append(f"{progress.KIND_LABEL[stage['kind']]} {stage['code']}")
