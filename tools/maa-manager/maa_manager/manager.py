@@ -122,7 +122,7 @@ def _evaluate(records, box, infer, support=False, assume=False):
             errors.append({"id": record["id"], "reason": str(exc)})
     for candidate in result:
         candidate["tier"] = TIERS[_tier(candidate, support)]
-    result.sort(key=lambda c: (_tier(c, support), len(c["inferred"]), len(c["gaps"]),
+    result.sort(key=lambda c: (_rank(c, support), len(c["inferred"]), len(c["gaps"]),
                                sum(a["source"] == "substitution" for a in c["assignments"]),
                                -(c["rating_ratio"] or 0), c["action_count"]))
     return result, errors
@@ -142,9 +142,18 @@ def _tier(candidate, support=False):
     return 4
 
 
+def _rank(candidate, support=False):
+    """Like _tier, but a script that only works through inferred substitutes ranks after one
+    that borrows the exact missing operator: a friend's original unit is the safer bet."""
+    tier = _tier(candidate, support)
+    if tier == 0 and candidate.get("inferred"):
+        return 1.5
+    return tier
+
+
 def _choose(candidates, model, support=False):
-    tier = _tier(candidates[0], support)
-    return selector.select([c for c in candidates if _tier(c, support) == tier], model)
+    rank = _rank(candidates[0], support)
+    return selector.select([c for c in candidates if _rank(c, support) == rank], model)
 
 
 def search(stage, limit=10):
