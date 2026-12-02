@@ -459,7 +459,7 @@ def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_c
         chosen = ranked[0]
 
 
-ALL_KINDS = ("main", "raid", "sub", "tough", "hard")
+ALL_KINDS = ("main", "raid", "sub", "story", "tough", "hard")
 
 
 def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True, allow_support=True,
@@ -474,7 +474,7 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
     the device is not where we expect.
     """
     box = _roster(None, live=True)
-    results, skipped, already = [], set(), []
+    results, skipped, already, story_needed = [], set(), [], []
     sanity = earned = trouble = fought = 0
     status = "stage_limit_reached"
     for _ in range(600):
@@ -484,6 +484,12 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
         if stage is None:
             status = "nothing_pending"
             break
+        if stage["kind"] == "story":
+            # Fight navigation cannot locate story-only nodes on the map; the player reads
+            # them. Skip it (stages behind it stay locked) and report it at the end.
+            story_needed.append(f"{stage['code']}「{stage['name']}」")
+            skipped.add(stage["stage_id"])
+            continue
         opened = native.open_stage(stage["nav"])
         if opened["status"] != "opened":
             skipped.add(stage["stage_id"])
@@ -531,6 +537,9 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
             status = "stopped_device_state"
             break
     extra = {"ask_user": SANITY_CHOICE} if status == "out_of_sanity" else {}
+    if story_needed:
+        extra["story_needed"] = story_needed
+        extra["story_note"] = "这些剧情关需要玩家手动点开并跳过剧情，之后的关卡才会解锁；完成后再次推图即可"
     return {**extra, "status": status, "originite_earned": earned, "sanity_spent_estimate": sanity,
             "battles": fought, "potions_left": sanity_potions,
             "stages": results, "already_three_stars": already, "remaining": progress.pending(5, tuple(kinds))}

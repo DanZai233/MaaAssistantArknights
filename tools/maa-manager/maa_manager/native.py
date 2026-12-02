@@ -41,11 +41,13 @@ SUB_TASK_EXTRA_INFO = 20003
 
 # Fight reaches these steps once the stage detail page of the requested stage is open.
 STAGE_DETAIL_STEPS = frozenset({"UsePrts", "UsePrts-StageSN", "StartButton1", "BattleStartPre"})
+# Story-only stages have no deploy button; stop once navigation confirms the stage name.
+STORY_STEPS = frozenset({"ClickedCorrectStage", "BattleStartPlot"})
 # Steps that only appear when sanity runs out (potion page, Originite page or their dialogs).
 SANITY_STEPS = ("UseMedicine", "MedicineConfirm", "UseStone", "StoneConfirm", "NoStone", "CloseStonePage")
 
 TIMEOUTS = {"OperBox": 900, "Depot": 600, "Fight": 3600, "Copilot": 3600, "OperProgress": 3600}
-TASKS = frozenset(TIMEOUTS) | {"StartUp", "CloseDown"}
+TASKS = frozenset(TIMEOUTS) | {"StartUp", "CloseDown", "Custom"}
 
 
 class MaaError(RuntimeError):
@@ -115,6 +117,7 @@ class _Session:
             "AsstStop": ([ctypes.c_void_p], ctypes.c_bool),
             "AsstRunning": ([ctypes.c_void_p], ctypes.c_bool),
             "AsstAsyncScreencap": ([ctypes.c_void_p, ctypes.c_bool], ctypes.c_int32),
+            "AsstBackToHome": ([ctypes.c_void_p], ctypes.c_bool),
             "AsstGetImageBgr": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64], ctypes.c_uint64),
         }
         for name, (arguments, result) in signatures.items():
@@ -160,6 +163,13 @@ class _Session:
                 return False
             time.sleep(0.2)
         return True
+
+    def back_to_home(self) -> None:
+        """Return to the game home screen with MAA's StartUp task: it starts the game if it is
+        closed and dismisses result screens, announcements and dialogs. (AsstBackToHome keeps
+        pressing Back and can quit the game, so it is not used.)"""
+        client = os.environ.get("MAA_CLIENT_TYPE", "Official")
+        self.run("StartUp", {"client_type": client, "start_game": True}, 600)
 
     def capture(self) -> tuple[bytes, int, int]:
         """Fresh screenshot as raw BGR bytes plus width and height."""
@@ -264,6 +274,8 @@ def summarize(task: str, events: list[tuple[int, dict]]) -> dict:
             infos.append((payload.get("what"), payload["details"]))
     data = extract(task, infos)
     steps = _steps(events)
+    if task == "Custom":
+        data["steps"] = steps[-50:]
     if task == "Copilot":
         data["outcome"] = battle_outcome(steps)
     if task in ("Copilot", "Fight"):
@@ -350,6 +362,28 @@ def count_stars(bgr: bytes, width: int, height: int) -> int:
     return stars
 
 
+def play_story(code: str, timeout: float = 300) -> dict:
+    """Open a story-only stage (ST) and skip its story with MAA's plot pipeline.
+
+    Fight navigation clicks the node and stops once the detail panel shows the right stage;
+    then BattleStartPlot -> SkipBattlePlot -> SkipBattlePlotConfirm -> EndOfPlot runs.
+    """
+    with _lock:
+        params = {"stage": code, "times": 1, "medicine": 0, "stone": 0}
+        opened = _session.run("Fight", params, 240, stop_on=STORY_STEPS)
+        if opened["status"] != "reached":
+            _session.back_to_home()
+            opened = _session.run("Fight", params, 240, stop_on=STORY_STEPS)
+        if opened["status"] != "reached":
+            return {"status": "navigation_failed", "stage": code, "errors": opened["errors"]}
+        time.sleep(1.5)
+        played = _session.run("Custom", {"task_names": ["BattleStartPlot"]}, timeout)
+    steps = played["data"].get("steps", [])
+    done = any(s.endswith(("SkipBattlePlotConfirm", "EndOfPlot")) for s in steps)
+    return {"status": "completed" if done else "failed", "stage": code, "steps": steps[-8:],
+            "errors": played["errors"]}
+
+
 def open_stage(code: str, timeout: float = 240) -> dict:
     """Navigate to a stage's detail page with Fight's navigation and stop before it starts.
 
@@ -359,8 +393,12 @@ def open_stage(code: str, timeout: float = 240) -> dict:
     header is then read to report how many stars the stage already has.
     """
     with _lock:
-        result = _session.run("Fight", {"stage": code, "times": 1, "medicine": 0, "stone": 0},
-                              timeout, stop_on=STAGE_DETAIL_STEPS)
+        params = {"stage": code, "times": 1, "medicine": 0, "stone": 0}
+        result = _session.run("Fight", params, timeout, stop_on=STAGE_DETAIL_STEPS)
+        if result["status"] != "reached":
+            # A previous battle may have left a result screen or dialog open: go home, retry once.
+            _session.back_to_home()
+            result = _session.run("Fight", params, timeout, stop_on=STAGE_DETAIL_STEPS)
         if result["status"] != "reached":
             return {"status": "navigation_failed", "stage": code, "errors": result["errors"]}
         time.sleep(1.5)  # let the detail panel finish its animation

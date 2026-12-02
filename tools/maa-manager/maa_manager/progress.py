@@ -15,8 +15,9 @@ import time
 from . import gamedata
 
 ORIGINITE = "4002"
-_ID = re.compile(r"^(main|sub|tough|hard)_(\d+)-(\d+(?:-\d+)?)(#f#|#s)?$")
-KIND_LABEL = {"main": "主线", "raid": "突袭", "sub": "支线", "tough": "磨难/险地", "hard": "磨难/险地"}
+_ID = re.compile(r"^(main|sub|tough|hard|st)_(\d+)-(\d+(?:-\d+)?)(#f#|#s)?$")
+KIND_LABEL = {"main": "主线", "raid": "突袭", "sub": "支线", "tough": "磨难/险地", "hard": "磨难/险地",
+              "story": "剧情"}
 
 
 def _path():
@@ -44,6 +45,8 @@ def _kind(stage_id: str, stage: dict) -> str | None:
     if not match:
         return None
     family = match.group(1)
+    if family == "st":
+        return "story" if stage.get("isStoryOnly") else None
     if family == "main":
         # #f# is 突袭 (chapters 0-9); #s is 险地, the hard mode of chapter 15 onwards.
         return {"#f#": "raid", "#s": "hard"}.get(match.group(4), "main")
@@ -58,15 +61,21 @@ def nav_name(stage: dict, kind: str) -> str:
 
 
 def universe() -> dict[str, dict]:
-    """Every navigable stage whose first three-star clear grants Originite Prime."""
+    """Every navigable stage whose first three-star clear grants Originite Prime, plus the story
+    stages (ST) that grant it or gate one of those stages."""
+    stages = gamedata.table("stage_table")["stages"]
     result = {}
-    for stage_id, stage in gamedata.table("stage_table")["stages"].items():
+    gates = set()
+    for stage_id, stage in stages.items():
         kind = _kind(stage_id, stage)
-        if kind is None or stage.get("isStoryOnly"):
+        if kind is None or (stage.get("isStoryOnly") and kind != "story"):
             continue
         rewards = (stage.get("stageDropInfo") or {}).get("displayDetailRewards") or []
         if not any(r.get("id") == ORIGINITE and r.get("dropType") == "COMPLETE" for r in rewards):
+            if kind == "story":
+                continue
             continue
+        gates.update(c["stageId"] for c in stage.get("unlockCondition") or [] if c["stageId"].startswith("st_"))
         match = _ID.match(stage_id)
         result[stage_id] = {
             "stage_id": stage_id, "code": stage["code"], "kind": kind, "nav": nav_name(stage, kind),
@@ -75,7 +84,19 @@ def universe() -> dict[str, dict]:
                       tuple(int(n) for n in match.group(3).split("-"))),
             "requires": [(c["stageId"], c.get("completeState", "PASS"))
                          for c in stage.get("unlockCondition") or []],
+            "originite": True,
         }
+    for stage_id in gates - set(result):
+        stage = stages.get(stage_id)
+        match = _ID.match(stage_id)
+        if stage and match and _kind(stage_id, stage) == "story":
+            result[stage_id] = {
+                "stage_id": stage_id, "code": stage["code"], "kind": "story", "nav": stage["code"], "sanity": 0,
+                "name": stage.get("name"), "order": (int(match.group(2)), 0, (int(match.group(3)),)),
+                "requires": [(c["stageId"], c.get("completeState", "PASS"))
+                             for c in stage.get("unlockCondition") or []],
+                "originite": False,
+            }
     return result
 
 
@@ -88,15 +109,44 @@ def _known(data, stages) -> set[str]:
             continue
         known.update(sid for sid, s in stages.items()
                      if s["kind"] == kind and s["order"] <= limit["order"])
+    # Story stages of earlier chapters were read on the way to the current one.
+    reached = _reached_chapter(known, stages)
+    known.update(sid for sid, s in stages.items() if s["kind"] == "story" and s["order"][0] < reached)
+    # A story stage that a cleared stage depends on must already have been read.
+    frontier = list(known)
+    while frontier:
+        stage = stages.get(frontier.pop())
+        for required, _ in (stage or {}).get("requires", []):
+            if required in stages and stages[required]["kind"] == "story" and required not in known:
+                known.add(required)
+                frontier.append(required)
     return known
 
 
+def _reached_chapter(known, stages) -> int:
+    chapters = [stages[sid]["order"][0] for sid in known if sid in stages and stages[sid]["kind"] == "main"]
+    return max(chapters, default=0)
+
+
+def _chapter_open(stage, known, stages) -> bool:
+    """Chapter openers have no unlock condition in the data; the next chapter opens only
+    after every main stage of the furthest reached chapter is cleared."""
+    reached = _reached_chapter(known, stages)
+    chapter = stage["order"][0]
+    if chapter <= reached:
+        return True
+    if chapter > reached + 1:
+        return False
+    return all(sid in known for sid, s in stages.items() if s["kind"] == "main" and s["order"][0] == reached)
+
+
 def _unlocked(stage, known, stages) -> bool:
-    # Prerequisites outside this list (tutorials, story-only nodes) are assumed done.
-    return all(required not in stages or required in known for required, _ in stage["requires"])
+    # Prerequisites outside this list (tutorials) are assumed done.
+    return _chapter_open(stage, known, stages) and all(
+        required not in stages or required in known for required, _ in stage["requires"])
 
 
-def pending(limit: int = 20, kinds: tuple[str, ...] = ("main", "raid", "sub")) -> dict:
+def pending(limit: int = 20, kinds: tuple[str, ...] = ("main", "raid", "sub", "story")) -> dict:
     """Stages still granting Originite Prime, in story order, with the ones playable now first."""
     stages = universe()
     data = load()
@@ -109,7 +159,8 @@ def pending(limit: int = 20, kinds: tuple[str, ...] = ("main", "raid", "sub")) -
     totals = {}
     for s in todo:
         totals[KIND_LABEL[s["kind"]]] = totals.get(KIND_LABEL[s["kind"]], 0) + 1
-    return {"originite_available": len(todo), "by_kind": totals, "declared": data["declared"],
+    return {"originite_available": sum(1 for s in todo if s.get("originite", True)), "by_kind": totals,
+            "declared": data["declared"],
             "observed_clears": len(data["cleared"]), "next": rows[:limit],
             "note": "每关首次三星奖励源石；未声明进度时，已三星的关卡也会出现在列表中"}
 
@@ -142,10 +193,11 @@ def record(stage_id: str, outcome: str) -> None:
         _store(data)
 
 
-def next_stage(skip: set[str] = frozenset(), kinds=("main", "raid", "sub")) -> dict | None:
+def next_stage(skip: set[str] = frozenset(), kinds=("main", "raid", "sub", "story")) -> dict | None:
     stages = universe()
     known = _known(load(), stages)
-    for stage in sorted(stages.values(), key=lambda s: s["order"]):
+    # Every normal stage first, then the hard modes (磨难 / 险地), each in story order.
+    for stage in sorted(stages.values(), key=lambda s: (s["kind"] in ("tough", "hard"), s["order"])):
         if (stage["stage_id"] not in known and stage["stage_id"] not in skip and stage["kind"] in kinds
                 and _unlocked(stage, known, stages)):
             return stage

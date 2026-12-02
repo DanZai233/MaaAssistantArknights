@@ -318,7 +318,7 @@ def push_plan(
 ) -> dict:
     """Stages whose first three-star clear still grants Originite Prime (main, 突袭, S stages),
     in story order with unlocked ones first, based on declared and observed progress."""
-    kinds = ("main", "raid", "sub") + (("tough", "hard") if include_hard else ())
+    kinds = ("main", "raid", "sub", "story") + (("tough", "hard") if include_hard else ())
     return progress.pending(limit, kinds)
 
 
@@ -359,7 +359,7 @@ def push_stages(
     sanity and do not count toward max_stages. Never uses Originite; potions only up to
     sanity_potions. When sanity runs out it stops with status out_of_sanity and ask_user: ask the
     player whether to use potions (how many) or wait, then call again."""
-    kinds = ["main", "raid", "sub"] + (["tough", "hard"] if include_hard else [])
+    kinds = ["main", "raid", "sub", "story"] + (["tough", "hard"] if include_hard else [])
     arguments = {"max_stages": max_stages, "max_sanity": max_sanity, "allow_support": allow_support,
                  "allow_inferred": allow_inferred, "train": train, "farm_runs": farm_runs,
                  "allow_catalyst": allow_catalyst, "kinds": kinds, "assume_skills": assume_skills,
