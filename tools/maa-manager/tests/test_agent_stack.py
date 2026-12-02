@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from maa_manager import agent, alternatives, gamedata, intel, knowledge, manager, native, server
+from maa_manager import agent, alternatives, gamedata, intel, knowledge, manager, native, progress, server
 
 
 def skill(trigger):
@@ -76,11 +76,12 @@ class AlternativesTest(Isolated):
         self.assertEqual(alternatives.automatic_rules(content, {"甲": {}, "乙": {}}, Path(), CHARS), [])
 
 
-def record(*names):
+def record(*names, ident=7, stage_id="main_01-07"):
     actions = [{"type": "Deploy", "name": n, "location": [1, 1], "direction": "Left"} for n in names]
-    content = {"stage_name": "main_01-07", "opers": [{"name": n, "skill": 1} for n in names],
+    content = {"stage_name": stage_id, "opers": [{"name": n, "skill": 1} for n in names],
                "actions": actions}
-    return {"id": 7, "stage_code": "1-7", "is_raid": False, "content": content, "views": 1}
+    return {"id": ident, "stage_id": stage_id, "stage_code": "1-7", "is_raid": False, "content": content,
+            "views": 1}
 
 
 class StageTest(Isolated):
@@ -94,11 +95,13 @@ class StageTest(Isolated):
             return {"status": "completed", "data": {}}
 
         with patch.object(manager.copilots, "search", return_value=[record("甲", "乙")]), \
-                patch.object(native, "run_task", side_effect=run):
+                patch.object(native, "run_task", side_effect=run), \
+                patch.object(native, "open_stage", return_value={"status": "opened", "errors": []}) as nav:
             blocked = manager.run_stage("1-7", 5, False, False, False, 0)
             result = manager.run_stage("1-7", 5, False, False, False, 0, allow_support=True)
         self.assertEqual(blocked["status"], "blocked")
-        self.assertEqual((result["status"], result["support"]), ("completed", "甲"))
+        self.assertEqual((result["status"], result["battles"][0]["support"]), ("completed", "甲"))
+        nav.assert_called_once_with("1-7")
         copilot = [p for t, p in calls if t == "Copilot"]
         self.assertEqual(len(copilot), 1)
         self.assertEqual(copilot[0]["support_unit_usage"], 1)
@@ -174,6 +177,17 @@ class TrainingTest(Isolated):
 
 
 class NativeTest(unittest.TestCase):
+    def test_battle_outcome_from_pipeline_steps(self):
+        def started(*names):
+            return [(native.SUB_TASK_START, {"subtask": "ProcessTask", "details": {"task": n}}) for n in names]
+
+        win = started("Copilot@WaitUntilEndOfAction", "Copilot@EndOfAction", "Copilot@StageDrops-Stars-3")
+        self.assertEqual(native.summarize("Copilot", win)["data"]["outcome"], "three_stars")
+        loss = started("Copilot@FightMissionFailed", "Copilot@EndOfAction")
+        self.assertEqual(native.summarize("Copilot", loss)["data"]["outcome"], "failed")
+        two = started("Copilot@EndOfAction")
+        self.assertEqual(native.summarize("Copilot", two)["data"]["outcome"], "not_three_stars")
+
     def test_summarize_callbacks(self):
         events = [
             (native.SUB_TASK_EXTRA_INFO, {"what": "DepotInfo", "details": {"done": True, "data": '{"30013": 4}'}}),
@@ -184,6 +198,78 @@ class NativeTest(unittest.TestCase):
                   (native.TASK_CHAIN_ERROR, {"taskchain": "OperProgress"})]
         result = native.summarize("OperProgress", events)
         self.assertEqual((result["status"], result["data"]["details"]), ("error", [{"name": "甲"}]))
+
+
+def stage(code, kind="MAIN", requires=(), originite=True, story=False):
+    rewards = [{"id": "4002", "dropType": "COMPLETE"}] if originite else []
+    return {"code": code, "stageType": kind, "apCost": 6, "isStoryOnly": story, "name": code,
+            "unlockCondition": [{"stageId": s, "completeState": c} for s, c in requires],
+            "stageDropInfo": {"displayDetailRewards": rewards}}
+
+
+STAGES = {"stages": {
+    "main_01-01": stage("1-1", requires=[("tr_01", "PASS")]),
+    "main_01-02": stage("1-2", requires=[("main_01-01", "PASS")]),
+    "main_01-03": stage("1-3", requires=[("main_01-02", "PASS")]),
+    "main_01-01#f#": stage("1-1", requires=[("main_01-03", "PASS"), ("main_01-01", "COMPLETE")]),
+    "sub_01-01": stage("S1-1", requires=[("main_01-02", "PASS")]),
+    "tough_01-01": stage("1-1", requires=[("main_01-03", "PASS")]),
+    "main_01-04": stage("1-4", story=True),
+    "act1_01": stage("AC-1"),
+}}
+
+
+class ProgressTest(Isolated):
+    def setUp(self):
+        super().setUp()
+        tables = patch.dict(gamedata._loaded, {"stage_table": STAGES})
+        tables.start()
+        self.addCleanup(tables.stop)
+
+    def test_universe_order_and_unlocks(self):
+        plan = progress.pending(10)
+        self.assertEqual(plan["originite_available"], 5)
+        self.assertEqual([(r["code"], r["unlocked"]) for r in plan["next"]][:2], [("1-1", True), ("1-2", False)])
+        self.assertEqual(progress.universe()["tough_01-01"]["nav"], "1-1-HARD")
+        progress.declare({"main": "1-2"})
+        self.assertEqual(progress.next_stage()["stage_id"], "main_01-03")
+        self.assertEqual(progress.next_stage({"main_01-03"})["stage_id"], "sub_01-01")
+        progress.record("main_01-03", "three_stars")
+        self.assertEqual(progress.next_stage({"sub_01-01"})["stage_id"], "main_01-01#f#")
+        with self.assertRaisesRegex(ValueError, "找不到"):
+            progress.declare({"main": "9-9"})
+
+    def test_push_records_clears_and_skips_unplayable(self):
+        def clear(stage_id, *args, **kwargs):
+            if stage_id == "main_01-02":
+                return {"status": "blocked", "gaps": [{"operator": "甲"}], "battles": []}
+            progress.record(stage_id, "three_stars")
+            return {"status": "completed", "outcome": "three_stars", "id": 1,
+                    "battles": [{"outcome": "three_stars"}]}
+
+        with patch.object(manager, "_roster", return_value={}), \
+                patch.object(manager, "run_stage", side_effect=clear) as run:
+            result = manager.push(10, 1000)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ["main_01-01", "main_01-02"])
+        self.assertEqual((result["status"], result["originite_earned"]), ("nothing_pending", 1))
+        with patch.object(manager, "_roster", return_value={}), \
+                patch.object(manager, "run_stage", side_effect=clear):
+            self.assertEqual(manager.push(10, 0)["status"], "sanity_budget_reached")
+
+    def test_defeat_tries_next_script(self):
+        outcomes = iter(["failed", "three_stars"])
+
+        def run(task, params, timeout=None):
+            return {"status": "completed", "data": {"outcome": next(outcomes)}}
+
+        manager._save("box", {"甲": {"id": "char_a"}})
+        scripts = [record("甲", ident=1, stage_id="main_01-01"), record("甲", ident=2, stage_id="main_01-01")]
+        with patch.object(manager.copilots, "search", return_value=scripts), \
+                patch.object(native, "run_task", side_effect=run), \
+                patch.object(native, "open_stage", return_value={"status": "opened", "errors": []}):
+            result = manager.run_stage("main_01-01", 5, False, False, False, 0, box={"甲": {}})
+        self.assertEqual([b["outcome"] for b in result["battles"]], ["failed", "three_stars"])
+        self.assertIn("main_01-01", progress.load()["cleared"])
 
 
 class IntelTest(Isolated):

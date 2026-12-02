@@ -8,7 +8,7 @@ from urllib.request import urlopen
 REVISION = "9a71210244df6a1db918b9637a43418c4727a5fd"
 SOURCE = f"https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/{REVISION}/zh_CN/gamedata/excel"
 TABLES = {"character_table", "gamedata_const", "building_data", "item_table", "skill_table",
-          "uniequip_table", "zone_table"}
+          "uniequip_table", "zone_table", "stage_table"}
 # Game professions spelled the way MaaCore's battle::parse_role_type accepts them.
 ROLE = dict(PIONEER="Pioneer", WARRIOR="Warrior", TANK="Tank", SNIPER="Sniper", CASTER="Caster",
             MEDIC="Medic", SUPPORT="Support", SPECIAL="Special")

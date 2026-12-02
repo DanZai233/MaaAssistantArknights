@@ -36,7 +36,11 @@ TASK_CHAIN_ERROR = 10000
 TASK_CHAIN_COMPLETED = 10002
 TASK_CHAIN_STOPPED = 10004
 SUB_TASK_ERROR = 20000
+SUB_TASK_START = 20001
 SUB_TASK_EXTRA_INFO = 20003
+
+# Fight reaches these steps once the stage detail page of the requested stage is open.
+STAGE_DETAIL_STEPS = frozenset({"UsePrts", "UsePrts-StageSN", "StartButton1", "BattleStartPre"})
 
 TIMEOUTS = {"OperBox": 900, "Depot": 600, "Fight": 3600, "Copilot": 3600, "OperProgress": 3600}
 TASKS = frozenset(TIMEOUTS) | {"StartUp", "CloseDown"}
@@ -144,7 +148,8 @@ class _Session:
         if not connected:
             raise MaaError(f"Cannot connect to {address}; start the emulator or set MAA_ADB_ADDRESS")
 
-    def run(self, task: str, params: dict, timeout: float) -> dict:
+    def run(self, task: str, params: dict, timeout: float, stop_on: frozenset[str] = frozenset()) -> dict:
+        """Run one task chain. With ``stop_on``, stop as soon as one of those steps starts."""
         self._connect()
         if self._lib.AsstRunning(self._handle):
             raise MaaError("MaaCore is already running a task")
@@ -156,24 +161,53 @@ class _Session:
         if not self._lib.AsstStart(self._handle):
             raise MaaError("AsstStart failed")
         deadline = time.monotonic() + timeout
+        reached = None
         with self._changed:
             while not any(msg == ALL_TASKS_COMPLETED for msg, _ in self._events):
+                reached = next((step for step in _steps(self._events) if step in stop_on), None)
                 left = deadline - time.monotonic()
-                if left <= 0:
+                if reached or left <= 0:
                     break
                 self._changed.wait(min(left, 1))
             events = list(self._events)
         result = summarize(task, events)
-        if not any(msg == ALL_TASKS_COMPLETED for msg, _ in events):
-            self._lib.AsstStop(self._handle)
+        if reached:
+            self._halt()
+            result.update(status="reached", reached=reached)
+        elif not any(msg == ALL_TASKS_COMPLETED for msg, _ in events):
+            self._halt()
             result["status"] = "timeout"
         return result
+
+    def _halt(self):
+        self._lib.AsstStop(self._handle)
+        for _ in range(60):
+            if not self._lib.AsstRunning(self._handle):
+                return
+            time.sleep(0.5)
 
     def close(self):
         if self._handle is not None:
             self._lib.AsstStop(self._handle)
             self._lib.AsstDestroy(self._handle)
             self._handle = None
+
+
+def _steps(events) -> list[str]:
+    """Names of pipeline steps (ProcessTask) that started, in order."""
+    return [payload.get("details", {}).get("task", "") for msg, payload in events
+            if msg == SUB_TASK_START and payload.get("subtask") == "ProcessTask"]
+
+
+def battle_outcome(steps: list[str]) -> str:
+    """Read the Copilot result from the pipeline: three stars, defeat, or cleared below three stars."""
+    if any("StageDrops-Stars" in s for s in steps):
+        return "three_stars"
+    if any("FightMissionFailed" in s for s in steps):
+        return "failed"
+    if any("EndOfAction" in s for s in steps):
+        return "not_three_stars"
+    return "unknown"
 
 
 def summarize(task: str, events: list[tuple[int, dict]]) -> dict:
@@ -191,7 +225,10 @@ def summarize(task: str, events: list[tuple[int, dict]]) -> dict:
             errors.append(f"{payload.get('subtask', '')}:{payload.get('first', '')}".strip(":"))
         elif msg == SUB_TASK_EXTRA_INFO and isinstance(payload.get("details"), dict):
             infos.append((payload.get("what"), payload["details"]))
-    return {"status": status, "task": task, "data": extract(task, infos), "errors": errors[-20:]}
+    data = extract(task, infos)
+    if task == "Copilot":
+        data["outcome"] = battle_outcome(_steps(events))
+    return {"status": status, "task": task, "data": data, "errors": errors[-20:]}
 
 
 def _last(infos, what):
@@ -231,3 +268,17 @@ def run_task(task: str, params: dict, timeout: float | None = None) -> dict:
     if task in ("OperBox", "Depot") and result["status"] == "completed" and not result["data"]:
         raise MaaError(f"{task} recognition returned no data; open the game home screen and retry")
     return result
+
+
+def open_stage(code: str, timeout: float = 240) -> dict:
+    """Navigate to a stage's detail page with Fight's navigation and stop before it starts.
+
+    Copilot's list mode only searches the chapter map that is already on screen, so the
+    stage must be opened first. Fight is stopped as soon as the detail page appears, which
+    also works for stages without three stars (where auto-deploy is unavailable).
+    """
+    with _lock:
+        result = _session.run("Fight", {"stage": code, "times": 1, "medicine": 0, "stone": 0},
+                              timeout, stop_on=STAGE_DETAIL_STEPS)
+    return {"status": "opened" if result["status"] == "reached" else "navigation_failed",
+            "stage": code, "errors": result["errors"]}

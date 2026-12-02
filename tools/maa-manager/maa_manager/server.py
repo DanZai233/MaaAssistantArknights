@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from . import intel, knowledge, manager, memory
+from . import intel, knowledge, manager, memory, progress
 
 mcp = FastMCP(
     "maa-box-manager",
@@ -24,8 +24,8 @@ mcp = FastMCP(
 )
 
 # Tools which change game state; agents must obtain approval before calling them.
-SPENDING = frozenset({"cultivate", "run_stage"})
-DEVICE = frozenset({"scan_box", "scan_depot", "cultivate", "run_stage"})
+SPENDING = frozenset({"cultivate", "run_stage", "push_stages"})
+DEVICE = frozenset({"scan_box", "scan_depot", "cultivate", "run_stage", "push_stages"})
 
 Stage = Annotated[str, Field(description="Stage code, name or ID, e.g. '1-7', '暴君', 'main_01-07'. "
                                          "Append '@raid' for challenge mode.")]
@@ -281,7 +281,59 @@ def run_stage(
                  "train": train, "farm_runs": farm_runs, "allow_catalyst": allow_catalyst,
                  "allow_support": allow_support}
     result = manager.once(request_id, "run_stage", arguments, manager.run_stage)
-    memory.log(f"run_stage {stage}: {result.get('status')} with script {result.get('id')}")
+    memory.log(f"run_stage {stage}: {result.get('status')} {result.get('outcome', '')} script {result.get('id')}")
+    return result
+
+
+# ------------------------------------------------------------------ story push (Originite Prime)
+
+@mcp.tool()
+def push_plan(
+    limit: Annotated[int, Field(ge=1, le=50)] = 20,
+    include_hard: Annotated[bool, Field(description="Include 磨难 / 险地 stages")] = False,
+) -> dict:
+    """Stages whose first three-star clear still grants Originite Prime (main, 突袭, S stages),
+    in story order with unlocked ones first, based on declared and observed progress."""
+    kinds = ("main", "raid", "sub") + (("tough", "hard") if include_hard else ())
+    return progress.pending(limit, kinds)
+
+
+@mcp.tool()
+def declare_progress(
+    main: Annotated[str | None, Field(description="Last main stage with three stars, e.g. 7-18; '' clears")] = None,
+    raid: Annotated[str | None, Field(description="Last 突袭 stage with three stars")] = None,
+    sub: Annotated[str | None, Field(description="Last S stage with three stars, e.g. S4-10")] = None,
+    tough: Annotated[str | None, Field(description="Last 磨难 stage with three stars")] = None,
+    hard: Annotated[str | None, Field(description="Last 险地 stage with three stars")] = None,
+) -> dict:
+    """Record the player's three-star progress so pushing skips stages already done."""
+    upto = {k: v for k, v in {"main": main, "raid": raid, "sub": sub, "tough": tough, "hard": hard}.items()
+            if v is not None}
+    return progress.declare(upto)
+
+
+@mcp.tool()
+def push_stages(
+    request_id: RequestId,
+    max_stages: Annotated[int, Field(ge=1, le=40, description="Stages to attempt in this run")] = 10,
+    max_sanity: Annotated[int, Field(ge=0, le=1000, description="Sanity budget for battles")] = 120,
+    allow_support: bool = True,
+    allow_inferred: bool = False,
+    include_hard: bool = False,
+    train: bool = False,
+    farm_runs: FarmRuns = 0,
+    allow_catalyst: bool = False,
+) -> dict:
+    """SPENDS SANITY. Push uncleared stages in unlock order with Box-matched scripts to earn
+    Originite Prime: navigate, auto formation, battle, verify three stars, try another script on
+    defeat, skip stages with no playable script. Never uses sanity potions or Originite."""
+    kinds = ["main", "raid", "sub"] + (["tough", "hard"] if include_hard else [])
+    arguments = {"max_stages": max_stages, "max_sanity": max_sanity, "allow_support": allow_support,
+                 "allow_inferred": allow_inferred, "train": train, "farm_runs": farm_runs,
+                 "allow_catalyst": allow_catalyst, "kinds": kinds}
+    result = manager.once(request_id, "push_stages", arguments, manager.push)
+    memory.log(f"push_stages: {result.get('status')}, +{result.get('originite_earned')} 源石, "
+               f"~{result.get('sanity_spent_estimate')} 理智")
     return result
 
 

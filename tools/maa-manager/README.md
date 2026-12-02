@@ -28,7 +28,7 @@ MAA 现成的能力：干员识别（OperBox，读取精英化、等级、潜能
 ```text
            DeepSeek ─┐                       ┌─ Claude / Cursor / 任意 MCP 客户端
                      ▼                       ▼
-              agent.py（参谋 Agent）    server.py（stdio MCP，24 个工具 + strategist prompt）
+              agent.py（参谋 Agent）    server.py（stdio MCP，27 个工具 + strategist prompt）
                      └──────────┬────────────┘
    knowledge.py  intel.py  memory.py │ manager.py ── copilots.py（作业站）
    官方数据解读   实时情报   长期记忆   │    │          planner.py（Box 校验、编队分配、改写作业）
@@ -91,9 +91,49 @@ maa-manager serve                      # stdio MCP 服务
 | 情报（只读） | `today_info`、`farm_options`、`events`、`announcements`、`announcement`、`web_search`、`web_fetch` |
 | 记忆 | `recall`、`remember`、`forget` |
 | Box 与规划 | `get_box`、`scan_box`、`scan_depot`、`set_operator_detail`、`search_copilots`、`plan_stage`、`cultivation_plan` |
-| 执行（消耗资源） | `cultivate`、`run_stage` |
+| 执行（消耗资源） | `cultivate`、`run_stage`、`push_stages` |
+| 推图进度 | `push_plan`、`declare_progress` |
 
 作业候选分为五档：`ready`、`support`（只缺一人，可借助战）、`trainable`（MaaCore 能练上去）、`needs_manual_level`（还要手动升级）、`blocked`。没有编队的"挂机"作业依赖游戏内现有编队，无法用 Box 校验，因此一律归为 blocked。
+
+## 推图攒源石
+
+主线、突袭、支线（S 关）、磨难和险地的每个关卡，**首次三星通关**都奖励源石（数据来自官方 stage_table 的 COMPLETE 奖励）。`push` 会按解锁顺序自动推进：
+
+1. 导航：用 MaaCore Fight 的关卡导航进入关卡详情页。未三星的关卡无法代理，Fight 会停在"代理指挥"这一步，此时立即停止，交给 Copilot。
+2. 选作业：在作业站搜索该关卡，用 Box 校验，优先 ready，其次借助战。
+3. 作战：Copilot 自动编队并执行作业，根据流水线中的 `StageDrops-Stars`（三星）和 `FightMissionFailed`（失败）判定结果。
+4. 三星通关后记入进度；失败则换一份作业再试；没有可用作业的关卡跳过，依赖它的后续关卡保持锁定。
+5. 达到关卡数或理智预算、没有可推的关卡，或者连续两次导航失败时停止。不使用理智药和源石。
+
+```bash
+maa-manager push --plan                          # 还剩多少源石、哪些关现在能打
+maa-manager tool declare_progress '{"main":"9-19","raid":"3-8","sub":"S4-10"}'   # 告诉它你三星推到哪了
+maa-manager push --stages 10 --sanity 150        # 开始推图
+maa-manager agent -p "帮我推还没三星的图攒源石，理智最多用 150"
+```
+
+不声明进度也可以运行，但已经三星的关卡会被重复打一遍（浪费理智，不会出错）。之后每次三星通关都会自动记录。
+
+## 和 MAA 图形界面的关系
+
+- MAA 图形界面里**没有**大模型配置。本工具不改动 MAA，而是直接加载 MAA.app 里的同一个 MaaCore 来操作模拟器，所以 MAA 的识别能力和更新都可以沿用。
+- **不要同时运行**：本工具运行时，不要在 MAA 图形界面里点"开始"，两者会争抢同一台模拟器。日常（基建、招募、刷理智）可以继续交给 MAA 图形界面，推图、抄作业和养成交给本工具。
+- 定时运行（macOS launchd）：把下面的配置保存为 `~/Library/LaunchAgents/com.maa.push.plist`，再执行 `launchctl load` 加载，每天 05:30 推一次图。
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.maa.push</string>
+  <key>ProgramArguments</key><array>
+    <string>/path/to/.venv/bin/maa-manager</string><string>push</string>
+    <string>--stages</string><string>8</string><string>--sanity</string><string>120</string>
+  </array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>5</integer><key>Minute</key><integer>30</integer></dict>
+  <key>StandardOutPath</key><string>/tmp/maa-push.log</string>
+</dict></plist>
+```
 
 ## 安全机制
 
@@ -111,3 +151,5 @@ maa-manager serve                      # stdio MCP 服务
 - MaaCore 不支持在当前精英阶段内单独升到指定等级，这类需求会以 `manual` 的形式返回。精英化前，MaaCore 会自动把当前阶段升满。
 - 推断替代默认关闭（`allow_inferred`）。替代只保证分支、位置和技能触发方式一致，干员的独特机制可能无法复现。
 - 自动刷图只选择 MaaCore 能直接导航的关卡（主线、支线、资源关、芯片关）。活动关的掉落会在 `events` 中展示，供参考。
+- 推图目前覆盖主线、突袭、S 关、磨难和险地。活动关卡、剧情关（ST，只需看剧情）和 17 章以后的六星挑战没有 MaaCore 导航支持，需要手动完成。
+- 练度补齐：森空岛接口能返回技能等级、专精和模组，但登录需要伪造数美风控设备指纹，存在账号风险，所以不接入。也可以逐个打开干员页做 OCR，但成本较高，目前没有实现。

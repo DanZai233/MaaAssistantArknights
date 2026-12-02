@@ -20,6 +20,14 @@ def main(argv=None):
     commands.add_parser("serve", help="启动 stdio MCP 服务")
     commands.add_parser("tools", help="列出全部工具")
 
+    push = commands.add_parser("push", help="推还没三星的关卡攒源石（不需要大模型）")
+    push.add_argument("--stages", type=int, default=10, help="本次最多尝试的关卡数，默认 10")
+    push.add_argument("--sanity", type=int, default=120, help="理智预算，默认 120")
+    push.add_argument("--no-support", action="store_true", help="不借助战")
+    push.add_argument("--inferred", action="store_true", help="允许同分支替代干员")
+    push.add_argument("--hard", action="store_true", help="包括磨难/险地")
+    push.add_argument("--plan", action="store_true", help="只列出待推关卡，不执行")
+
     tool = commands.add_parser("tool", help="直接调用一个工具")
     tool.add_argument("name")
     tool.add_argument("arguments", nargs="?", default="{}", help="JSON 参数")
@@ -40,6 +48,17 @@ def main(argv=None):
     if args.command == "tool":
         result = server.call(args.name, json.loads(args.arguments))
         print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
+        return 0
+    if args.command == "push":
+        import time
+
+        name = "push_plan" if args.plan else "push_stages"
+        arguments = {"include_hard": args.hard}
+        if not args.plan:
+            arguments.update(request_id=f"cli-push-{time.strftime('%Y%m%d%H%M%S')}", max_stages=args.stages,
+                             max_sanity=args.sanity, allow_support=not args.no_support,
+                             allow_inferred=args.inferred)
+        print(json.dumps(server.call(name, arguments), ensure_ascii=False, indent=1, default=str))
         return 0
 
     from .agent import MODEL, Agent, approve_all, ask_terminal, deny_all, repl
