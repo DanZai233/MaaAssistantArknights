@@ -1,0 +1,233 @@
+"""Run one MaaCore task synchronously and return its structured callbacks.
+
+The connection is configured with environment variables so the CLI, the MCP
+server and tests share the same behaviour:
+
+* ``MAA_CORE_DIR``: folder containing libMaaCore (default: the macOS MAA.app).
+* ``MAA_RESOURCE_DIR``: the ``resource`` folder (see :mod:`gamedata`).
+* ``MAA_INCREMENTAL_DIR``: optional hot-update resource folder.
+* ``MAA_ADB_PATH``: adb executable (default: auto-detected).
+* ``MAA_ADB_ADDRESS``: device serial (default ``127.0.0.1:5555``).
+* ``MAA_CONNECT_CONFIG``: MaaCore connection preset (default ``General``).
+* ``MAA_TOUCH_MODE``: ``minitouch`` / ``maatouch`` / ``adb`` (default ``maatouch``).
+"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import json
+import os
+import platform
+import shutil
+import threading
+import time
+from pathlib import Path
+
+from . import gamedata
+
+_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_char_p, ctypes.c_void_p)
+_LIBRARY = {"darwin": "libMaaCore.dylib", "linux": "libMaaCore.so", "windows": "MaaCore.dll"}
+_TOUCH_MODE_KEY = 2
+
+# AsstMsg values, see src/MaaCore/Common/AsstMsg.h
+ALL_TASKS_COMPLETED = 3
+TASK_CHAIN_ERROR = 10000
+TASK_CHAIN_COMPLETED = 10002
+TASK_CHAIN_STOPPED = 10004
+SUB_TASK_ERROR = 20000
+SUB_TASK_EXTRA_INFO = 20003
+
+TIMEOUTS = {"OperBox": 900, "Depot": 600, "Fight": 3600, "Copilot": 3600, "OperProgress": 3600}
+TASKS = frozenset(TIMEOUTS) | {"StartUp", "CloseDown"}
+
+
+class MaaError(RuntimeError):
+    pass
+
+
+def _adb() -> str:
+    if path := os.environ.get("MAA_ADB_PATH"):
+        return path
+    for candidate in (
+        "/Applications/BlueStacks.app/Contents/MacOS/hd-adb",
+        "/Applications/MuMuPlayer.app/Contents/MacOS/MuMuEmulator.app/Contents/MacOS/tools/adb",
+    ):
+        if Path(candidate).is_file():
+            return candidate
+    if found := shutil.which("adb"):
+        return found
+    raise MaaError("adb not found; set MAA_ADB_PATH")
+
+
+class _Session:
+    """One MaaCore instance. MaaCore runs one task chain at a time."""
+
+    def __init__(self):
+        self._lib = None
+        self._handle = None
+        self._callback = _CALLBACK(self._on_message)
+        self._events: list[tuple[int, dict]] = []
+        self._changed = threading.Condition()
+
+    def _on_message(self, msg, details, _arg):
+        try:
+            payload = json.loads(details.decode("utf-8", "replace")) if details else {}
+        except ValueError:
+            payload = {}
+        with self._changed:
+            self._events.append((int(msg), payload))
+            self._changed.notify_all()
+
+    def _load(self):
+        if self._lib is not None:
+            return
+        system = platform.system().lower()
+        default = "/Applications/MAA.app/Contents/Frameworks"
+        folder = Path(os.environ.get("MAA_CORE_DIR", default)).expanduser()
+        library = folder / _LIBRARY.get(system, "libMaaCore.so")
+        if not library.is_file():
+            raise MaaError(f"MaaCore library not found: {library}; set MAA_CORE_DIR")
+        loader = ctypes.WinDLL if system == "windows" else ctypes.CDLL  # type: ignore[attr-defined]
+        lib = loader(str(library))
+        signatures = {
+            "AsstSetUserDir": ([ctypes.c_char_p], ctypes.c_bool),
+            "AsstLoadResource": ([ctypes.c_char_p], ctypes.c_bool),
+            "AsstCreateEx": ([_CALLBACK, ctypes.c_void_p], ctypes.c_void_p),
+            "AsstDestroy": ([ctypes.c_void_p], None),
+            "AsstSetInstanceOption": (
+                [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p],
+                ctypes.c_bool,
+            ),
+            "AsstConnect": ([ctypes.c_void_p] + [ctypes.c_char_p] * 3, ctypes.c_bool),
+            "AsstConnected": ([ctypes.c_void_p], ctypes.c_bool),
+            "AsstAppendTask": (
+                [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p],
+                ctypes.c_int32,
+            ),
+            "AsstStart": ([ctypes.c_void_p], ctypes.c_bool),
+            "AsstStop": ([ctypes.c_void_p], ctypes.c_bool),
+            "AsstRunning": ([ctypes.c_void_p], ctypes.c_bool),
+        }
+        for name, (arguments, result) in signatures.items():
+            function = getattr(lib, name)
+            function.argtypes, function.restype = arguments, result
+        # MaaCore writes logs and debug images under the user dir; app bundles are read-only.
+        user = gamedata.state_dir() / "maacore"
+        user.mkdir(parents=True, exist_ok=True)
+        if not lib.AsstSetUserDir(str(user).encode()):
+            raise MaaError(f"AsstSetUserDir failed: {user}")
+        root = gamedata.resource_dir().parent
+        if not lib.AsstLoadResource(str(root).encode()):
+            raise MaaError(f"AsstLoadResource failed: {root}")
+        extra = os.environ.get("MAA_INCREMENTAL_DIR")
+        if extra and not lib.AsstLoadResource(str(Path(extra).expanduser()).encode()):
+            raise MaaError(f"AsstLoadResource failed for {extra}")
+        self._lib = lib
+
+    def _connect(self):
+        self._load()
+        if self._handle is None:
+            self._handle = self._lib.AsstCreateEx(self._callback, None)
+            if not self._handle:
+                raise MaaError("AsstCreateEx failed")
+            mode = os.environ.get("MAA_TOUCH_MODE", "maatouch")
+            if not self._lib.AsstSetInstanceOption(self._handle, _TOUCH_MODE_KEY, mode.encode()):
+                raise MaaError(f"Unsupported touch mode: {mode}")
+        if self._lib.AsstConnected(self._handle):
+            return
+        address = os.environ.get("MAA_ADB_ADDRESS", "127.0.0.1:5555")
+        config = os.environ.get("MAA_CONNECT_CONFIG", "General")
+        connected = self._lib.AsstConnect(
+            self._handle, _adb().encode(), address.encode(), config.encode()
+        )
+        if not connected:
+            raise MaaError(f"Cannot connect to {address}; start the emulator or set MAA_ADB_ADDRESS")
+
+    def run(self, task: str, params: dict, timeout: float) -> dict:
+        self._connect()
+        if self._lib.AsstRunning(self._handle):
+            raise MaaError("MaaCore is already running a task")
+        with self._changed:
+            self._events.clear()
+        body = json.dumps(params, ensure_ascii=False).encode()
+        if not self._lib.AsstAppendTask(self._handle, task.encode(), body):
+            raise MaaError(f"MaaCore rejected {task} parameters: {params}")
+        if not self._lib.AsstStart(self._handle):
+            raise MaaError("AsstStart failed")
+        deadline = time.monotonic() + timeout
+        with self._changed:
+            while not any(msg == ALL_TASKS_COMPLETED for msg, _ in self._events):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._changed.wait(min(left, 1))
+            events = list(self._events)
+        result = summarize(task, events)
+        if not any(msg == ALL_TASKS_COMPLETED for msg, _ in events):
+            self._lib.AsstStop(self._handle)
+            result["status"] = "timeout"
+        return result
+
+    def close(self):
+        if self._handle is not None:
+            self._lib.AsstStop(self._handle)
+            self._lib.AsstDestroy(self._handle)
+            self._handle = None
+
+
+def summarize(task: str, events: list[tuple[int, dict]]) -> dict:
+    """Reduce MaaCore callbacks to a status, task specific data and readable errors."""
+    status = "completed"
+    errors = []
+    infos = []
+    for msg, payload in events:
+        if msg == TASK_CHAIN_ERROR:
+            status = "error"
+            errors.append(str(payload.get("taskchain", task)))
+        elif msg == TASK_CHAIN_STOPPED and status != "error":
+            status = "stopped"
+        elif msg == SUB_TASK_ERROR:
+            errors.append(f"{payload.get('subtask', '')}:{payload.get('first', '')}".strip(":"))
+        elif msg == SUB_TASK_EXTRA_INFO and isinstance(payload.get("details"), dict):
+            infos.append((payload.get("what"), payload["details"]))
+    return {"status": status, "task": task, "data": extract(task, infos), "errors": errors[-20:]}
+
+
+def _last(infos, what):
+    found = [d for w, d in infos if w == what and d.get("done", True)]
+    return found[-1] if found else None
+
+
+def extract(task: str, infos: list[tuple[str, dict]]):
+    if task == "OperBox":
+        box = _last(infos, "OperBoxInfo")
+        return [op for op in (box or {}).get("own_opers", []) if op.get("own", True)]
+    if task == "Depot":
+        depot = _last(infos, "DepotInfo")
+        data = (depot or {}).get("data", {})
+        return json.loads(data) if isinstance(data, str) else data
+    if task == "OperProgress":
+        return {
+            "details": [d for w, d in infos if w == "OperProgressDetail"],
+            "summary": _last(infos, "OperProgressSummary"),
+        }
+    if task == "Fight":
+        drops = [d for w, d in infos if w == "StageDrops"]
+        return {"drops": drops, "times": len(drops)}
+    return {"info": [{"what": w, **d} for w, d in infos[-20:]]}
+
+
+_session = _Session()
+_lock = threading.Lock()
+atexit.register(_session.close)
+
+
+def run_task(task: str, params: dict, timeout: float | None = None) -> dict:
+    if task not in TASKS:
+        raise ValueError(f"Unsupported MaaCore task: {task}")
+    with _lock:
+        result = _session.run(task, params, timeout or TIMEOUTS.get(task, 600))
+    if task in ("OperBox", "Depot") and result["status"] == "completed" and not result["data"]:
+        raise MaaError(f"{task} recognition returned no data; open the game home screen and retry")
+    return result

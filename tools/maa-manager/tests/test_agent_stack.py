@@ -1,0 +1,258 @@
+import datetime as dt
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from maa_manager import agent, alternatives, gamedata, intel, knowledge, manager, native, server
+
+
+def skill(trigger):
+    return {"levels": [{"skillType": trigger, "name": trigger}]}
+
+
+def char(name, rarity, branch, *skills, profession="SNIPER"):
+    return {
+        "name": name, "rarity": f"TIER_{rarity}", "profession": profession, "subProfessionId": branch,
+        "position": "RANGED", "isNotObtainable": False, "allSkillLvlup": [{}] * 6,
+        "skills": [{"skillId": s, "unlockCond": {"phase": f"PHASE_{i}"}} for i, s in enumerate(skills)],
+    }
+
+
+CHARS = {
+    "char_a": char("甲", 6, "fastshot", "a1", "a2", "a3"),
+    "char_b": char("乙", 5, "fastshot", "b1", "b2"),
+    "char_c": char("丙", 4, "fastshot", "c1"),
+    "char_d": char("丁", 6, "lord", "d1", profession="WARRIOR"),
+}
+SKILLS = {"a1": skill("AUTO"), "a2": skill("MANUAL"), "a3": skill("AUTO"),
+          "b1": skill("MANUAL"), "b2": skill("AUTO"), "c1": skill("AUTO"), "d1": skill("MANUAL")}
+
+
+class Isolated(unittest.TestCase):
+    """Private state, resource and game data folders for every test."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        resource = root / "resource"
+        resource.mkdir()
+        battle = {k: {"name": v["name"], "profession": v["profession"]} for k, v in CHARS.items()}
+        (resource / "battle_data.json").write_text(json.dumps({"chars": battle}))
+        (resource / "stages.json").write_text("[]")
+        env = patch.dict(os.environ, {"MAA_MANAGER_DIR": str(root / "state"),
+                                      "MAA_RESOURCE_DIR": str(resource), "MAA_GAMEDATA_DIR": str(root)})
+        env.start()
+        self.addCleanup(env.stop)
+        tables = patch.dict(gamedata._loaded, {"character_table": CHARS, "skill_table": SKILLS}, clear=True)
+        tables.start()
+        self.addCleanup(tables.stop)
+        for name in ("MAA_BOX_FILE", "MAA_DEPOT_FILE", "MAA_SUBSTITUTIONS_FILE"):
+            os.environ.pop(name, None)
+
+
+class AlternativesTest(Isolated):
+    def test_same_branch_closest_rarity_and_matching_trigger(self):
+        content = {"stage_name": "main_01-07",
+                   "opers": [{"name": "甲", "skill": 3, "requirements": {"skill_level": 10}}]}
+        box = {"乙": {"id": "char_b", "elite": 2}, "丙": {"id": "char_c"}, "丁": {"id": "char_d"}}
+        rules = alternatives.automatic_rules(content, box, Path(), CHARS, SKILLS)
+        self.assertEqual([r["replacement"]["name"] for r in rules], ["乙", "丙"])
+        first = rules[0]["replacement"]
+        # Source skill 3 is automatic; 乙's automatic skill is its second one.
+        self.assertEqual((first["skill"], first["requirements"], first["role"]),
+                         (2, {"elite": 1, "skill_level": 7}, "Sniper"))
+
+    def test_manual_skill_maps_to_manual_skill(self):
+        content = {"stage_name": "x", "opers": [{"name": "甲", "skill": 2}]}
+        rules = alternatives.automatic_rules(content, {"乙": {"id": "char_b"}}, Path(), CHARS, SKILLS)
+        self.assertEqual(rules[0]["replacement"]["skill"], 1)
+
+    def test_owned_operator_needs_no_rule(self):
+        content = {"stage_name": "x", "opers": [{"name": "甲", "skill": 1}]}
+        self.assertEqual(alternatives.automatic_rules(content, {"甲": {}, "乙": {}}, Path(), CHARS), [])
+
+
+def record(*names):
+    actions = [{"type": "Deploy", "name": n, "location": [1, 1], "direction": "Left"} for n in names]
+    content = {"stage_name": "main_01-07", "opers": [{"name": n, "skill": 1} for n in names],
+               "actions": actions}
+    return {"id": 7, "stage_code": "1-7", "is_raid": False, "content": content, "views": 1}
+
+
+class StageTest(Isolated):
+    def test_single_absentee_is_borrowed_from_support(self):
+        calls = []
+
+        def run(task, params, timeout=None):
+            calls.append((task, params))
+            if task == "OperBox":
+                return {"status": "completed", "data": [{"id": "char_b", "name": "乙", "elite": 0, "level": 1}]}
+            return {"status": "completed", "data": {}}
+
+        with patch.object(manager.copilots, "search", return_value=[record("甲", "乙")]), \
+                patch.object(native, "run_task", side_effect=run):
+            blocked = manager.run_stage("1-7", 5, False, False, False, 0)
+            result = manager.run_stage("1-7", 5, False, False, False, 0, allow_support=True)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual((result["status"], result["support"]), ("completed", "甲"))
+        copilot = [p for t, p in calls if t == "Copilot"]
+        self.assertEqual(len(copilot), 1)
+        self.assertEqual(copilot[0]["support_unit_usage"], 1)
+
+    def test_plan_reports_tiers(self):
+        manager._save("box", {"乙": {"id": "char_b", "elite": 0, "level": 1}})
+        with patch.object(manager.copilots, "search", return_value=[record("甲", "乙"), record("乙")]):
+            plan = manager.plan_stage("1-7", allow_support=True)
+        self.assertEqual([c["tier"] for c in plan["candidates"]], ["ready", "support"])
+
+
+def plan(farm=(), native_plan=None, catalyst=False):
+    return {"unavailable": {}, "estimate_notes": [], "farm": list(farm), "native_plan": native_plan,
+            "manual": [], "needs_catalyst": catalyst}
+
+
+def farm(short, open_now=True):
+    return {"item": "30013", "name": "固源岩组", "short": short, "stage": "1-7", "open_now": open_now}
+
+
+class TrainingTest(Isolated):
+    def train(self, plans, outcomes, budget=10, catalyst=False):
+        history = []
+        with patch.object(manager, "cultivation_plan", side_effect=plans), \
+                patch.object(manager, "scan_depot", return_value={}), \
+                patch.object(native, "run_task", side_effect=outcomes) as run:
+            step, used = manager._train("甲", {"elite": 2}, {}, budget, history, catalyst)
+        return step, used, history, run
+
+    def test_farm_in_batches_then_promote(self):
+        success = {"status": "completed", "data": {"details": [{"name": "甲", "result": "Success"}]}}
+        step, used, history, run = self.train(
+            [plan([farm(3)]), plan([farm(1)]), plan(native_plan={"name": "甲", "elite": 2})],
+            [{"status": "completed", "data": {"times": 2}}, {"status": "completed", "data": {"times": 1}},
+             success])
+        self.assertEqual((step["status"], used), ("completed", 3))
+        self.assertEqual(run.call_args_list[0].args, ("Fight", {"stage": "1-7", "times": 5}))
+        self.assertEqual([h["operation"] for h in history], ["farm", "farm", "train"])
+
+    def test_stops_without_progress_closed_stage_and_consent(self):
+        step, *_ = self.train([plan([farm(3)]), plan([farm(3)])], [{"status": "completed", "data": {"times": 5}}])
+        self.assertEqual(step["status"], "no_observed_drop")
+        step, *_ = self.train([plan([farm(3, open_now=False)])], [])
+        self.assertEqual(step["status"], "stages_closed_today")
+        step, _, _, run = self.train([plan(native_plan={"name": "甲", "elite": 2}, catalyst=True)], [])
+        self.assertEqual(step["status"], "needs_consent")
+        run.assert_not_called()
+
+    def test_consented_catalyst_is_not_a_blocker(self):
+        promotion = plan(native_plan={"name": "甲", "elite": 2}, catalyst=True)
+        promotion["unavailable"] = {"32001": 4}
+        success = {"status": "completed", "data": {"details": [{"result": "Success"}]}}
+        step, *_ = self.train([promotion], [success], catalyst=True)
+        self.assertEqual(step["status"], "completed")
+        promotion["unavailable"] = {"32001": 4, "31013": 1}
+        step, *_ = self.train([promotion], [], catalyst=True)
+        self.assertEqual(step["status"], "unavailable_material")
+
+    def test_native_failure_is_classified(self):
+        busy = {"status": "completed", "data": {"details": [{"result": "Skipped",
+                                                             "result_detail": "TrainingRoomBusy"}]}}
+        step, *_ = self.train([plan(native_plan={"name": "甲", "skill_mastery": [0, 0, 1]})], [busy])
+        self.assertEqual(step["status"], "training_room_busy")
+
+    def test_request_id_prevents_spending_twice(self):
+        work = unittest.mock.Mock(return_value={"status": "completed"})
+        arguments = {"farm_runs": 1}
+        self.assertEqual(manager.once("r1", "x", arguments, work), {"status": "completed"})
+        self.assertEqual(manager.once("r1", "x", arguments, work), {"status": "completed"})
+        work.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "different"):
+            manager.once("r1", "x", {"farm_runs": 2}, work)
+
+
+class NativeTest(unittest.TestCase):
+    def test_summarize_callbacks(self):
+        events = [
+            (native.SUB_TASK_EXTRA_INFO, {"what": "DepotInfo", "details": {"done": True, "data": '{"30013": 4}'}}),
+            (native.TASK_CHAIN_COMPLETED, {"taskchain": "Depot"}),
+        ]
+        self.assertEqual(native.summarize("Depot", events)["data"], {"30013": 4})
+        events = [(native.SUB_TASK_EXTRA_INFO, {"what": "OperProgressDetail", "details": {"name": "甲"}}),
+                  (native.TASK_CHAIN_ERROR, {"taskchain": "OperProgress"})]
+        result = native.summarize("OperProgress", events)
+        self.assertEqual((result["status"], result["data"]["details"]), ("error", [{"name": "甲"}]))
+
+
+class IntelTest(Isolated):
+    def test_server_day_and_weekly_opening(self):
+        wednesday = dt.datetime(2026, 12, 2, 3, 59, tzinfo=intel.CN)
+        self.assertEqual(intel.game_day(wednesday), 2)
+        self.assertEqual(intel.game_day(wednesday + dt.timedelta(minutes=1)), 3)
+        zone = {"weeklyAdditionInfo": {"weekly_9": {"daysOfWeek": [2, 4, 6, 7]}}, "zones": {}}
+        with patch.dict(gamedata._loaded, {"zone_table": zone}):
+            stage = {"zoneId": "weekly_9"}
+            self.assertTrue(intel.stage_open(stage, wednesday))
+            self.assertFalse(intel.stage_open(stage, wednesday + dt.timedelta(hours=1)))
+
+
+class KnowledgeTest(unittest.TestCase):
+    def test_render_templates(self):
+        board = [{"key": "attack@atk_scale", "value": 1.1}, {"key": "times", "value": 5.0}]
+        text = "<@ba.vup>{times}</>连射，攻击力提升至{attack@atk_scale:0%}，减少{-times}"
+        self.assertEqual(knowledge.render(text, board), "5连射，攻击力提升至110%，减少-5")
+
+    def test_guide_search(self):
+        sections = knowledge.guide("专精")
+        self.assertTrue(sections and "专精" in sections[0]["text"])
+        self.assertGreater(len(knowledge.guide()), 10)
+
+
+def reply(content="", calls=None, reasoning="思考"):
+    message = {"role": "assistant", "content": content, "reasoning_content": reasoning}
+    if calls:
+        message["tool_calls"] = [{"id": f"c{i}", "type": "function",
+                                  "function": {"name": n, "arguments": json.dumps(a)}}
+                                 for i, (n, a) in enumerate(calls)]
+    return {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+
+class AgentTest(Isolated):
+    def make(self, replies, approve=agent.deny_all, budget=10):
+        bot = agent.Agent(approve=approve, farm_budget=budget, trace=lambda _: None)
+        complete = patch.object(bot, "_complete", side_effect=replies)
+        complete.start()
+        self.addCleanup(complete.stop)
+        return bot
+
+    def test_tool_loop_passes_reasoning_back(self):
+        bot = self.make([reply(calls=[("strategy_guide", {"query": "替代"})]), reply("结论")])
+        self.assertEqual(bot.ask("怎么替代？"), "结论")
+        assistant, tool = bot.messages[2], bot.messages[3]
+        self.assertEqual(assistant["reasoning_content"], "思考")
+        self.assertIn("同分支", tool["content"])
+
+    def test_spending_needs_approval_and_budget(self):
+        calls = [("cultivate", {"operator": "甲", "elite": 2, "farm_runs": 50}),
+                 ("cultivate", {"operator": "甲", "elite": 2, "farm_runs": 5})]
+        bot = self.make([reply(calls=calls), reply("好")])
+        with patch.object(server, "call") as call:
+            bot.ask("精二甲")
+        call.assert_not_called()
+        results = [json.loads(m["content"]) for m in bot.messages if m["role"] == "tool"]
+        self.assertIn("预算", results[0]["error"])
+        self.assertEqual(results[1]["status"], "denied_by_user")
+
+    def test_approved_spending_reduces_budget(self):
+        bot = self.make([reply(calls=[("cultivate", {"operator": "甲", "farm_runs": 5})]), reply("完成")],
+                        approve=agent.approve_all)
+        with patch.object(server, "call", return_value={"status": "completed", "farm_runs": 4}) as call:
+            bot.ask("练甲")
+        self.assertTrue(call.call_args.args[1]["request_id"].startswith("cultivate-"))
+        self.assertEqual(bot.farm_budget, 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

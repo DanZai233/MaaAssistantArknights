@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maa-box-manager"
+version = "0.2.0"
+description = "Arknights strategist agent and MCP server on top of MaaCore"
+requires-python = ">=3.11"
+dependencies = ["mcp>=1.12,<2", "filelock>=3.13,<4"]
+
+[project.scripts]
+maa-manager = "maa_manager.__main__:main"
+
+[tool.setuptools]
+packages = ["maa_manager"]
+
+[tool.setuptools.package-data]
+maa_manager = ["knowledge/*.md"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"maa_manager/agent.py" = ["E501"]
