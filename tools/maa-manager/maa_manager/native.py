@@ -401,9 +401,18 @@ def open_stage(code: str, timeout: float = 240) -> dict:
             result = _session.run("Fight", params, timeout, stop_on=STAGE_DETAIL_STEPS)
         if result["status"] != "reached":
             return {"status": "navigation_failed", "stage": code, "errors": result["errors"]}
-        time.sleep(1.5)  # let the detail panel finish its animation
-        try:
-            stars = count_stars(*_session.capture())
-        except MaaError:
-            stars = None
+        time.sleep(2)  # let the detail panel finish its animation
+        stars = None
+        # The panel slides in and the first frames can be stale: read several frames and keep
+        # the best, so a stage that already has three stars is never replayed.
+        for _ in range(5):
+            try:
+                found = count_stars(*_session.capture())
+            except MaaError:
+                found = None
+            if found is not None:
+                stars = max(stars or 0, found)
+            if stars == 3:
+                break
+            time.sleep(1)
     return {"status": "opened", "stage": code, "stars": stars, "errors": result["errors"]}

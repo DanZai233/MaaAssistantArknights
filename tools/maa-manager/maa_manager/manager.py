@@ -475,6 +475,7 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
     """
     box = _roster(None, live=True)
     results, skipped, already, story_needed = [], set(), [], []
+    unreachable = set()
     sanity = earned = trouble = fought = 0
     status = "stage_limit_reached"
     for _ in range(600):
@@ -490,13 +491,19 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
             story_needed.append(f"{stage['code']}「{stage['name']}」")
             skipped.add(stage["stage_id"])
             continue
+        group = (stage["order"][0], stage["kind"])
+        if group in unreachable:
+            skipped.add(stage["stage_id"])
+            continue
         opened = native.open_stage(stage["nav"])
         if opened["status"] != "opened":
+            # MAA could not reach this chapter in this mode: skip the whole group, try others.
+            unreachable.add(group)
             skipped.add(stage["stage_id"])
             results.append({"stage": stage["code"], "kind": progress.KIND_LABEL[stage["kind"]],
-                            "status": "navigation_failed"})
+                            "status": "navigation_failed", "note": "本章该难度导航失败，已跳过整章"})
             trouble += 1
-            if trouble >= 2:
+            if trouble >= 3:
                 status = "stopped_device_state"
                 break
             continue
@@ -532,8 +539,10 @@ def push(max_stages, max_sanity, limit=10, use_model=False, allow_inferred=True,
             trouble = 0
             continue
         skipped.add(stage["stage_id"])
+        if battles:
+            progress.note_failure(stage["stage_id"])
         trouble = trouble + 1 if outcome.get("outcome") in ("not_started", "unknown") else 0
-        if trouble >= 2:
+        if trouble >= 3:
             status = "stopped_device_state"
             break
     extra = {"ask_user": SANITY_CHOICE} if status == "out_of_sanity" else {}

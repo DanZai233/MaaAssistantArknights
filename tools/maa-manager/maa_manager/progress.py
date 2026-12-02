@@ -28,6 +28,8 @@ def load() -> dict:
     path = _path()
     data = json.loads(path.read_bytes()) if path.is_file() else {}
     data.setdefault("cleared", {})
+    data.setdefault("passed", {})
+    data.setdefault("failed", {})
     data.setdefault("declared", {})
     return data
 
@@ -140,10 +142,12 @@ def _chapter_open(stage, known, stages) -> bool:
     return all(sid in known for sid, s in stages.items() if s["kind"] == "main" and s["order"][0] == reached)
 
 
-def _unlocked(stage, known, stages) -> bool:
-    # Prerequisites outside this list (tutorials) are assumed done.
+def _unlocked(stage, known, stages, passed=frozenset()) -> bool:
+    """PASS prerequisites only need a clear; COMPLETE ones need three stars. Prerequisites
+    outside this list (tutorials) are assumed done."""
     return _chapter_open(stage, known, stages) and all(
-        required not in stages or required in known for required, _ in stage["requires"])
+        required not in stages or required in known or (state != "COMPLETE" and required in passed)
+        for required, state in stage["requires"])
 
 
 def pending(limit: int = 20, kinds: tuple[str, ...] = ("main", "raid", "sub", "story")) -> dict:
@@ -151,10 +155,12 @@ def pending(limit: int = 20, kinds: tuple[str, ...] = ("main", "raid", "sub", "s
     stages = universe()
     data = load()
     known = _known(data, stages)
+    passed = set(data["passed"])
     todo = sorted((s for sid, s in stages.items() if sid not in known and s["kind"] in kinds),
                   key=lambda s: s["order"])
     rows = [{k: s[k] for k in ("stage_id", "code", "kind", "name", "sanity")}
-            | {"kind_label": KIND_LABEL[s["kind"]], "unlocked": _unlocked(s, known, stages)} for s in todo]
+            | {"kind_label": KIND_LABEL[s["kind"]], "unlocked": _unlocked(s, known, stages, passed)}
+            for s in todo]
     rows.sort(key=lambda r: not r["unlocked"])
     totals = {}
     for s in todo:
@@ -187,18 +193,41 @@ def declare(upto: dict[str, str]) -> dict:
 
 
 def record(stage_id: str, outcome: str) -> None:
+    """three_stars marks the stage done; a clear below three stars still unlocks PASS gates."""
     data = load()
     if outcome == "three_stars":
         data["cleared"][stage_id] = time.strftime("%Y-%m-%d %H:%M")
         _store(data)
+    elif outcome == "not_three_stars":
+        data["passed"][stage_id] = time.strftime("%Y-%m-%d %H:%M")
+        _store(data)
 
 
-def next_stage(skip: set[str] = frozenset(), kinds=("main", "raid", "sub", "story")) -> dict | None:
+RETRY_AFTER_HOURS = 12
+
+
+def note_failure(stage_id: str) -> None:
+    """Remember that every playable script failed, so the next runs try other stages first."""
+    data = load()
+    data["failed"][stage_id] = time.time()
+    _store(data)
+
+
+def recently_failed() -> set[str]:
+    cutoff = time.time() - RETRY_AFTER_HOURS * 3600
+    return {sid for sid, at in load()["failed"].items() if at >= cutoff}
+
+
+def next_stage(skip: set[str] = frozenset(), kinds=("main", "raid", "sub", "story"),
+               retry_failed: bool = False) -> dict | None:
     stages = universe()
-    known = _known(load(), stages)
+    skip = set(skip) | (set() if retry_failed else recently_failed())
+    data = load()
+    known = _known(data, stages)
+    passed = set(data["passed"])
     # Every normal stage first, then the hard modes (磨难 / 险地), each in story order.
     for stage in sorted(stages.values(), key=lambda s: (s["kind"] in ("tough", "hard"), s["order"])):
         if (stage["stage_id"] not in known and stage["stage_id"] not in skip and stage["kind"] in kinds
-                and _unlocked(stage, known, stages)):
+                and _unlocked(stage, known, stages, passed)):
             return stage
     return None
