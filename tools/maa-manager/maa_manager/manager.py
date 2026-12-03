@@ -410,11 +410,11 @@ def cultivate(name, goal, farm_runs, allow_catalyst=False, sanity_potions=0):
 
 def run_stage(stage, limit, use_model, allow_inferred, train, farm_runs, allow_catalyst=False,
               allow_support=False, attempts=2, box=None, preopened=False, assume_skills=True,
-              sanity_potions=0):
+              sanity_potions=0, exclude=()):
     """Clear one stage: pick the best script, optionally train, battle, and on a defeat try the
     next playable script (up to ``attempts`` battles). Three-star clears update story progress;
     a stage that already shows three stars is recorded and left alone."""
-    records = copilots.search(stage, gamedata.resource_dir(), limit)
+    records = [r for r in copilots.search(stage, gamedata.resource_dir(), limit) if r["id"] not in set(exclude)]
     if not records:
         return {"status": "no_script", "stage": stage}
     box = box if box is not None else _roster(None, live=True)
