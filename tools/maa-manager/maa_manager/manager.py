@@ -43,7 +43,7 @@ def scan_box():
     if len(saved) >= 20 and len(result) < len(saved) * 0.6:
         # OperBox reads whatever list the game shows; a stale filter or a non-box screen
         # returns a handful of operators. Return home and let MAA navigate on its own.
-        native.back_to_home()
+        native._session.back_to_home()
         retry = _scan_box_once()
         if len(retry) > len(result):
             result = retry
