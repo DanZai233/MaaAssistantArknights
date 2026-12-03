@@ -16,7 +16,7 @@ maa-manager = "maa_manager.__main__:main"
 packages = ["maa_manager", "maa_manager.knowledge"]
 
 [tool.setuptools.package-data]
-maa_manager = ["knowledge/*.md"]
+maa_manager = ["knowledge/*.md", "overlay/resource/tasks/*.json"]
 
 [tool.ruff]
 line-length = 120

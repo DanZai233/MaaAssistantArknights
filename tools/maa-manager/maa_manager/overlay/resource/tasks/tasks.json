@@ -1,0 +1,21 @@
+{
+    "BattleStartPre": {
+        "doc": "maa-manager: wait for the squad screen and accept the 环境难度兼容 dialog that hard stages show when the lower difficulty is not three-starred yet",
+        "postDelay": 3500,
+        "next": ["MaaManagerCompatConfirm", "MaaManagerReturn"]
+    },
+    "MaaManagerCompatConfirm": {
+        "algorithm": "OcrDetect",
+        "text": ["确认难度兼容"],
+        "roi": [760, 500, 520, 80],
+        "action": "ClickRect",
+        "specificRect": [1060, 635, 170, 45],
+        "postDelay": 3500,
+        "next": []
+    },
+    "MaaManagerReturn": {
+        "algorithm": "JustReturn",
+        "action": "DoNothing",
+        "next": []
+    }
+}

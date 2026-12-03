@@ -132,6 +132,9 @@ class _Session:
         root = gamedata.resource_dir().parent
         if not lib.AsstLoadResource(str(root).encode()):
             raise MaaError(f"AsstLoadResource failed: {root}")
+        overlay = Path(__file__).with_name("overlay")
+        if not lib.AsstLoadResource(str(overlay).encode()):
+            raise MaaError(f"AsstLoadResource failed: {overlay}")
         extra = os.environ.get("MAA_INCREMENTAL_DIR")
         if extra and not lib.AsstLoadResource(str(Path(extra).expanduser()).encode()):
             raise MaaError(f"AsstLoadResource failed for {extra}")

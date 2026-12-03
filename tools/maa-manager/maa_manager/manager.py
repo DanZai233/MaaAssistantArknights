@@ -36,16 +36,32 @@ def _local_json(env, default, cache=None):
 
 
 def scan_box():
-    records = native.run_task("OperBox", {})["data"]
+    """Read the operator box. OperBox only recognises the box page, so a scan taken while the
+    game is elsewhere returns a handful of operators; such a scan must not replace the roster."""
+    saved = _local_json("MAA_BOX_FILE", {}, "box")
+    result = _scan_box_once()
+    if len(saved) >= 20 and len(result) < len(saved) * 0.6:
+        # OperBox reads whatever list the game shows; a stale filter or a non-box screen
+        # returns a handful of operators. Return home and let MAA navigate on its own.
+        native.back_to_home()
+        retry = _scan_box_once()
+        if len(retry) > len(result):
+            result = retry
+    if len(saved) >= 20 and len(result) < len(saved) * 0.6:
+        return saved
+    _save("box", result)
+    return result
+
+
+def _scan_box_once():
     result = {}
-    for record in records:
+    for record in native.run_task("OperBox", {})["data"]:
         name = record["name"]
         # Alternate forms share one name; keep the better trained record.
         rank = (record.get("elite", 0), record.get("level", 0))
         if name in result and (result[name].get("elite", 0), result[name].get("level", 0)) >= rank:
             continue
         result[name] = record.copy()
-    _save("box", result)
     return result
 
 
@@ -57,9 +73,14 @@ def scan_depot():
 
 def _roster(box, live=False):
     file = _local_json("MAA_BOX_FILE", {}, "box")
+    # Older snapshots keep [elite, level, potential] instead of full records.
+    file = {name: record if isinstance(record, dict) else
+            dict(zip(("elite", "level", "potential"), record, strict=False)) for name, record in file.items()}
     if live or (box is None and not file):
         saved = file
         roster = scan_box()
+        if len(roster) < len(saved) * 0.6 and len(saved) >= 20:
+            roster = {**saved, **roster}
         # OperBox lacks skills and modules; restore them only for the same operator ID.
         for name, record in roster.items():
             old = saved.get(name, {})
